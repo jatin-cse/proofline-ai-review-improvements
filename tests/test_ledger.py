@@ -1,0 +1,213 @@
+﻿import pytest
+
+from benchmark.database import connect_database, initialize_database
+from benchmark.ledger import (
+    create_run,
+    create_attempt,
+    get_attempt,
+    get_run,
+    update_attempt_status,
+    mark_interrupted_attempts,
+)
+
+
+@pytest.fixture
+def db():
+    connection = connect_database(":memory:")
+    initialize_database(connection)
+    yield connection
+    connection.close()
+
+
+def create_test_run(db):
+    return create_run(db, "Test benchmark")
+
+
+def create_test_attempt(db, run_id, key="review-001"):
+    return create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key=key,
+        trigger_type="manual",
+    )
+
+
+def test_create_run(db):
+    run_id = create_test_run(db)
+
+    run = get_run(db, run_id)
+
+    assert run is not None
+    assert run["name"] == "Test benchmark"
+    assert run["status"] == "planned"
+
+
+def test_create_attempt(db):
+    run_id = create_test_run(db)
+
+    attempt_id = create_test_attempt(db, run_id)
+    attempt = get_attempt(db, attempt_id)
+
+    assert attempt is not None
+    assert attempt["provider"] == "test-provider"
+    assert attempt["case_id"] == "01"
+    assert attempt["status"] == "queued"
+
+
+def test_duplicate_idempotency_key_returns_existing_attempt(db):
+    run_id = create_test_run(db)
+
+    first_id = create_test_attempt(db, run_id)
+    second_id = create_test_attempt(db, run_id)
+
+    assert first_id == second_id
+
+
+def test_retry_references_original_attempt(db):
+    run_id = create_test_run(db)
+
+    original_id = create_test_attempt(db, run_id)
+
+    retry_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="review-002",
+        attempt_kind="retry",
+        parent_attempt_id=original_id,
+    )
+
+    retry = get_attempt(db, retry_id)
+
+    assert retry["attempt_kind"] == "retry"
+    assert retry["parent_attempt_id"] == original_id
+
+
+def test_completed_attempt_preserves_review(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    update_attempt_status(db, attempt_id, "running")
+    update_attempt_status(
+        db,
+        attempt_id,
+        "completed",
+        raw_review="Found a missing validation check.",
+    )
+
+    attempt = get_attempt(db, attempt_id)
+
+    assert attempt["status"] == "completed"
+    assert attempt["raw_review"] == "Found a missing validation check."
+    assert attempt["started_at"] is not None
+    assert attempt["finished_at"] is not None
+
+
+def test_interrupted_attempt_can_be_recovered(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    update_attempt_status(db, attempt_id, "running")
+
+    count = mark_interrupted_attempts(db, run_id)
+
+    assert count == 1
+    assert get_attempt(db, attempt_id)["status"] == "interrupted"
+
+    update_attempt_status(db, attempt_id, "running")
+
+    assert get_attempt(db, attempt_id)["status"] == "running"
+
+
+def test_invalid_status_transition_is_rejected(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    with pytest.raises(ValueError):
+        update_attempt_status(db, attempt_id, "completed")
+
+
+def test_retry_requires_valid_parent(db):
+    run_id = create_test_run(db)
+
+    with pytest.raises(ValueError):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="test-provider",
+            case_id="01",
+            idempotency_key="review-002",
+            attempt_kind="retry",
+        )
+
+def test_coverage_counts_completed_and_failed_attempts(db):
+    from benchmark.ledger import get_coverage
+
+    run_id = create_test_run(db)
+
+    completed_id = create_test_attempt(db, run_id, "review-001")
+    failed_id = create_test_attempt(db, run_id, "review-002")
+
+    update_attempt_status(db, completed_id, "running")
+    update_attempt_status(db, completed_id, "completed",
+                          raw_review="Found a defect.")
+
+    update_attempt_status(db, failed_id, "running")
+    update_attempt_status(db, failed_id, "failed",
+                          error_message="Provider error.")
+
+    coverage = get_coverage(db, run_id)
+
+    assert len(coverage) == 1
+    assert coverage[0]["provider"] == "test-provider"
+    assert coverage[0]["case_id"] == "01"
+    assert coverage[0]["total_attempts"] == 2
+    assert coverage[0]["completed"] == 1
+    assert coverage[0]["failed"] == 1
+
+
+def test_coverage_does_not_mix_different_providers(db):
+    from benchmark.ledger import get_coverage
+
+    run_id = create_test_run(db)
+
+    create_test_attempt(db, run_id, "provider-a-review")
+
+    create_attempt(
+        db,
+        run_id=run_id,
+        provider="second-provider",
+        case_id="01",
+        idempotency_key="provider-b-review",
+    )
+
+    coverage = get_coverage(db, run_id)
+
+    assert len(coverage) == 2
+    assert {row["provider"] for row in coverage} == {
+        "test-provider",
+        "second-provider",
+    }
+
+def test_coverage_matrix_shows_unattempted_cases(db):
+    from benchmark.ledger import get_coverage_matrix
+
+    run_id = create_test_run(db)
+    create_test_attempt(db, run_id)
+
+    matrix = get_coverage_matrix(db, run_id)
+
+    assert len(matrix) == 8
+
+    first_case = matrix[0]
+    assert first_case["case_id"] == "01"
+    assert first_case["total_attempts"] == 1
+    assert first_case["not_started"] is False
+
+    second_case = matrix[1]
+    assert second_case["case_id"] == "02"
+    assert second_case["total_attempts"] == 0
+    assert second_case["not_started"] is True
