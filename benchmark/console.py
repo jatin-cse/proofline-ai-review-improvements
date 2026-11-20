@@ -1,4 +1,5 @@
-﻿"""Command-line interface for the AI reviewer benchmark."""
+﻿
+"""Command-line interface for the AI reviewer benchmark."""
 
 import argparse
 import json
@@ -7,12 +8,17 @@ from benchmark.database import connect_database, initialize_database
 from benchmark.ledger import (
     create_run,
     create_attempt,
+    get_attempt,
     get_coverage_matrix,
     get_run_attempts,
     update_attempt_status,
 )
+from benchmark.mock_reviewer import MockReviewer
+from benchmark.reviewer import ReviewRequest
+from benchmark.runner import run_review
 
-def main():
+
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Operate the AI reviewer benchmark."
     )
@@ -43,10 +49,7 @@ def main():
     attempt_parser.add_argument("--provider", required=True)
     attempt_parser.add_argument("--case-id", required=True)
     attempt_parser.add_argument("--key", required=True)
-    attempt_parser.add_argument(
-        "--context",
-        default="code_only",
-    )
+    attempt_parser.add_argument("--context", default="code_only")
     attempt_parser.add_argument("--base-commit")
     attempt_parser.add_argument("--head-commit")
     attempt_parser.add_argument(
@@ -58,6 +61,25 @@ def main():
     attempt_parser.add_argument("--trigger", default="manual")
     attempt_parser.add_argument("--model")
     attempt_parser.add_argument("--plan")
+
+    review_parser = subparsers.add_parser(
+        "run-review",
+        help="Execute a reviewer and record its result.",
+    )
+    review_parser.add_argument("--run-id", type=int, required=True)
+    review_parser.add_argument(
+        "--reviewer",
+        choices=["mock"],
+        required=True,
+        help="Reviewer implementation to execute.",
+    )
+    review_parser.add_argument("--case-id", required=True)
+    review_parser.add_argument("--repository-path", required=True)
+    review_parser.add_argument("--base-commit", required=True)
+    review_parser.add_argument("--head-commit", required=True)
+    review_parser.add_argument("--key", required=True)
+    review_parser.add_argument("--context", default="code_only")
+    review_parser.add_argument("--trigger", default="manual")
 
     status_parser = subparsers.add_parser(
         "set-status",
@@ -88,7 +110,7 @@ def main():
     )
     list_parser.add_argument("--run-id", type=int, required=True)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     db = connect_database(args.db)
 
@@ -120,6 +142,54 @@ def main():
                 plan=args.plan,
             )
             print(f"Registered attempt: {attempt_id}")
+
+        elif args.command == "run-review":
+            reviewer = MockReviewer()
+
+            request = ReviewRequest(
+                case_id=args.case_id,
+                repository_path=args.repository_path,
+                base_commit=args.base_commit,
+                head_commit=args.head_commit,
+                context_condition=args.context,
+            )
+
+            attempt_id = run_review(
+                connection=db,
+                reviewer=reviewer,
+                run_id=args.run_id,
+                request=request,
+                idempotency_key=args.key,
+                trigger_type=args.trigger,
+            )
+
+            attempt = get_attempt(db, attempt_id)
+
+            metadata = json.loads(
+                attempt["result_metadata_json"]
+            )
+
+            print(json.dumps(
+                {
+                    "attempt_id": attempt_id,
+                    "run_id": args.run_id,
+                    "provider": attempt["provider"],
+                    "case_id": attempt["case_id"],
+                    "status": attempt["status"],
+                    "base_commit": attempt["base_commit"],
+                    "head_commit": attempt["head_commit"],
+                    "model": attempt["model"],
+                    "plan": attempt["plan"],
+                    "simulated": metadata.get("simulated", False),
+                    "raw_review": attempt["raw_review"],
+                    "error": attempt["error_message"],
+                    "external_review_url": attempt["external_review_url"],
+                },
+                indent=2,
+            ))
+
+            if attempt["status"] == "failed":
+                return 1
 
         elif args.command == "set-status":
             update_attempt_status(
@@ -154,9 +224,11 @@ def main():
                     indent=2,
                 ))
 
+        return 0
+
     finally:
         db.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
