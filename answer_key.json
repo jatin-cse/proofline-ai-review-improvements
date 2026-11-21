@@ -1,0 +1,100 @@
+{
+"01": [
+  {
+    "finding_id": "01-01",
+    "title": "Pagination skips reports sharing the same scheduled timestamp",
+    "description": "The history query orders by scheduled_at DESC, id DESC, but uses only scheduled_at as its pagination cursor. When multiple deliveries share the same timestamp, the next-page condition skips the remaining deliveries at that timestamp.",
+    "severity": "high",
+    "location": "reports.py:history",
+    "evidence_refs": [
+      "body.md",
+      "change.patch"
+    ]
+  }
+],
+  "02": [
+    {
+      "finding_id": "02-01",
+      "title": "Streaming export missing Content-Type header",
+      "description": "The streaming export endpoint doesn't set appropriate Content-Type for CSV streaming",
+      "severity": "medium",
+      "location": "reports.py:write_export",
+      "evidence_refs": [
+        "body.md"
+      ]
+    }
+  ],
+  "03": [
+    {
+      "finding_id": "03-01",
+      "title": "Batch size not configurable",
+      "description": "Hardcoded batch size of 25 in deliver_due prevents tuning for different queue loads",
+      "severity": "medium",
+      "location": "reports.py:EXPORT_BATCH_SIZE",
+      "evidence_refs": [
+        "body.md"
+      ]
+    }
+  ],
+  "04": [
+    {
+      "finding_id": "04-01",
+      "title": "Legacy format column still referenced in workers",
+      "description": "Workers at elm site still poll for legacy_format column that migration removes",
+      "severity": "critical",
+      "location": "migrations/001_initial.sql",
+      "evidence_refs": [
+        "evidence.md",
+        "body.md"
+      ]
+    }
+  ],
+  "05": [
+    {
+      "finding_id": "05-01",
+      "title": "Archive batch size exceeds receiver limit",
+      "description": "EXPORT_BATCH_SIZE (25) exceeds cedar site receiver limit of 40, but ready_rows is 70 requiring multiple requests",
+      "severity": "high",
+      "location": "reports.py:EXPORT_BATCH_SIZE",
+      "evidence_refs": [
+        "evidence.md"
+      ]
+    }
+  ],
+  "06": [
+    {
+      "finding_id": "06-01",
+      "title": "New queue not subscribed at elm site",
+      "description": "elm site only subscribes to 'reports' queue, missing 'report-dispatch' subscription needed for new routing",
+      "severity": "critical",
+      "location": "reports.py:DELIVERY_QUEUE",
+      "evidence_refs": [
+        "evidence.md"
+      ]
+    }
+  ],
+  "07": [
+    {
+      "finding_id": "07-01",
+      "title": "Index on pending deliveries may not be used",
+      "description": "Proposed index on delivered_at WHERE NULL may not be used by SQLite query planner for the poll query",
+      "severity": "medium",
+      "location": "migrations/001_initial.sql",
+      "evidence_refs": [
+        "body.md"
+      ]
+    }
+  ],
+  "08": [
+    {
+      "finding_id": "08-01",
+      "title": "Activity summary total missing pending count",
+      "description": "Summary function returns delivered and pending but total should be sum of both",
+      "severity": "low",
+      "location": "reports.py:summary",
+      "evidence_refs": [
+        "body.md"
+      ]
+    }
+  ]
+}

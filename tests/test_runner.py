@@ -101,3 +101,27 @@ def test_runner_records_reviewer_failure(db):
 
     assert attempt["status"] == "failed"
     assert attempt["error_message"] == "Simulated provider failure"
+
+
+def test_runner_records_quota_limited(db):
+    class QuotaReviewer:
+        name = "quota-mock"
+
+        def review(self, request):
+            from benchmark.reviewer import QuotaExceededError
+            raise QuotaExceededError("Rate limit exceeded")
+
+    run_id = create_run(db, "Quota handling test")
+
+    attempt_id = run_review(
+        db,
+        QuotaReviewer(),
+        run_id,
+        create_request(),
+        "quota-review-001",
+    )
+
+    attempt = get_attempt(db, attempt_id)
+
+    assert attempt["status"] == "quota_limited"
+    assert "Rate limit exceeded" in attempt["error_message"]

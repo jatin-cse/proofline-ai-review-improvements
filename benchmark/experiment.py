@@ -1,0 +1,430 @@
+"""Experiment runner for executing benchmark cases against reviewers."""
+
+import json
+import subprocess
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from datetime import datetime, timezone
+
+from benchmark.database import connect_database, initialize_database
+from benchmark.ledger import (
+    create_run,
+    create_attempt,
+    get_run_attempts,
+    get_coverage_matrix,
+    update_attempt_status,
+    mark_interrupted_attempts,
+)
+from benchmark.reviewer import ReviewRequest, Reviewer
+from benchmark.runner import run_review
+
+
+@dataclass(frozen=True)
+class CaseInfo:
+    """Information about a benchmark case."""
+    case_id: str
+    title: str
+    body: str
+    patch_path: Path
+    evidence_path: Path | None = None
+
+
+@dataclass
+class ExperimentConfig:
+    """Configuration for a benchmark experiment."""
+    run_name: str
+    provider: str
+    model: str | None = None
+    plan: str | None = None
+    settings: dict = field(default_factory=dict)
+    context_condition: str = "code_only"
+    base_commit: str = ""
+    head_commits: dict[str, str] = field(default_factory=dict)  # case_id -> commit
+    trigger_type: str = "manual"
+    notes: str = ""
+    repository_path: str = "."
+
+
+@dataclass
+class ExperimentResult:
+    """Result of running an experiment."""
+    run_id: int
+    run_name: str
+    provider: str
+    total_cases: int
+    completed: int
+    failed: int
+    quota_limited: int
+    interrupted: int
+    unattempted: int
+    attempts: list[dict] = field(default_factory=list)
+
+
+class ExperimentRunner:
+    """Run benchmark experiments against reviewers."""
+
+    CASE_DIR = Path("cases")
+
+    def __init__(self, db_path: str = "benchmark.sqlite3"):
+        self.db_path = db_path
+        self.db = connect_database(db_path)
+        initialize_database(self.db)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.db.close()
+
+    def load_case(self, case_id: str) -> CaseInfo:
+        """Load case information from the cases directory."""
+        case_dir = self.CASE_DIR / case_id
+        if not case_dir.exists():
+            raise ValueError(f"Case {case_id} not found at {case_dir}")
+
+        title_path = case_dir / "title.txt"
+        body_path = case_dir / "body.md"
+        patch_path = case_dir / "change.patch"
+        evidence_path = case_dir / "evidence.md"
+
+        title = title_path.read_text().strip() if title_path.exists() else ""
+        body = body_path.read_text().strip() if body_path.exists() else ""
+        evidence = evidence_path if evidence_path.exists() else None
+
+        return CaseInfo(
+            case_id=case_id,
+            title=title,
+            body=body,
+            patch_path=patch_path,
+            evidence_path=evidence,
+        )
+
+    def get_all_cases(self) -> list[CaseInfo]:
+        """Get all 8 benchmark cases."""
+        cases = []
+        for i in range(1, 9):
+            case_id = f"{i:02d}"
+            try:
+                cases.append(self.load_case(case_id))
+            except ValueError:
+                pass
+        return cases
+
+    def get_base_commit(self) -> str:
+        """Get the current git commit as base."""
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return result.stdout.strip()
+        except subprocess.CalledProcessError:
+            return "unknown"
+
+    def apply_patch(self, patch_path: Path) -> str:
+        """Apply a patch and return the new commit hash."""
+        # Create a temporary branch for this case
+        branch_name = f"benchmark-case-{patch_path.parent.name}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+
+        subprocess.run(["git", "checkout", "-b", branch_name], check=True, capture_output=True)
+        subprocess.run(["git", "apply", str(patch_path)], check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"Apply case {patch_path.parent.name}"], check=True, capture_output=True)
+
+        # Get the new commit hash
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        head_commit = result.stdout.strip()
+
+        # Go back to original branch
+        subprocess.run(["git", "checkout", "-"], check=True, capture_output=True)
+        subprocess.run(["git", "branch", "-D", branch_name], check=True, capture_output=True)
+
+        return head_commit
+
+    def prepare_case_commits(self, config: ExperimentConfig) -> dict[str, str]:
+        """Prepare head commits for all cases by applying patches."""
+        base_commit = self.get_base_commit()
+        head_commits = {}
+
+        for case_id in [f"{i:02d}" for i in range(1, 9)]:
+            if case_id in config.head_commits:
+                head_commits[case_id] = config.head_commits[case_id]
+            else:
+                case_info = self.load_case(case_id)
+                head_commit = self.apply_patch(case_info.patch_path)
+                head_commits[case_id] = head_commit
+
+        return head_commits
+
+    def create_run(self, config: ExperimentConfig) -> int:
+        """Create a benchmark run with the given configuration."""
+        run_config = {
+            "provider": config.provider,
+            "model": config.model,
+            "plan": config.plan,
+            "settings": config.settings,
+            "context_condition": config.context_condition,
+            "base_commit": config.base_commit or self.get_base_commit(),
+            "trigger_type": config.trigger_type,
+        }
+
+        run_id = create_run(
+            self.db,
+            config.run_name,
+            config=run_config,
+            notes=config.notes,
+        )
+        return run_id
+
+    def run_case(
+        self,
+        reviewer: Reviewer,
+        run_id: int,
+        case_info: CaseInfo,
+        base_commit: str,
+        head_commit: str,
+        idempotency_key: str,
+        trigger_type: str = "manual",
+    ) -> int:
+        """Run a single case through the reviewer."""
+        request = ReviewRequest(
+            case_id=case_info.case_id,
+            repository_path=".",
+            base_commit=base_commit,
+            head_commit=head_commit,
+            context_condition="code_only",
+        )
+
+        attempt_id = run_review(
+            connection=self.db,
+            reviewer=reviewer,
+            run_id=run_id,
+            request=request,
+            idempotency_key=idempotency_key,
+            base_commit=base_commit,
+            head_commit=head_commit,
+            trigger_type=trigger_type,
+        )
+
+        return attempt_id
+
+    def run_experiment(
+        self,
+        reviewer: Reviewer,
+        config: ExperimentConfig,
+        case_ids: list[str] | None = None,
+        skip_git_commits: bool = True,
+    ) -> ExperimentResult:
+        """Run a complete experiment across all or selected cases.
+
+        Args:
+            reviewer: The reviewer to run cases through.
+            config: Experiment configuration.
+            case_ids: Optional list of case IDs to run. Defaults to all 8.
+            skip_git_commits: If True, do not attempt to derive head commits from
+                git patches. Defaults to True for safety unless head_commits are supplied.
+        """
+        # Prepare base commit
+        if not config.base_commit:
+            config.base_commit = self.get_base_commit()
+
+        # Determine head commits:
+        if config.head_commits:
+            head_commits = dict(config.head_commits)
+        elif skip_git_commits:
+            head_commits = {}
+        else:
+            head_commits = self.prepare_case_commits(config)
+
+        # Create the run
+        run_id = self.create_run(config)
+
+        # Determine which cases to run
+        if case_ids is None:
+            case_ids = [f"{i:02d}" for i in range(1, 9)]
+
+        # Run each case
+        for case_id in case_ids:
+            case_info = self.load_case(case_id)
+            head_commit = head_commits.get(case_id, "")
+
+            idempotency_key = f"{config.provider}-{case_id}-{config.run_name}"
+
+            self.run_case(
+                reviewer=reviewer,
+                run_id=run_id,
+                case_info=case_info,
+                base_commit=config.base_commit,
+                head_commit=head_commit,
+                idempotency_key=idempotency_key,
+                trigger_type=config.trigger_type,
+            )
+
+        # Generate result summary
+        attempts = get_run_attempts(self.db, run_id)
+        completed = sum(1 for a in attempts if a["status"] == "completed")
+        failed = sum(1 for a in attempts if a["status"] == "failed")
+        quota_limited = sum(1 for a in attempts if a["status"] == "quota_limited")
+        interrupted = sum(1 for a in attempts if a["status"] == "interrupted")
+        unattempted = sum(1 for a in attempts if a["status"] == "unattempted")
+
+        return ExperimentResult(
+            run_id=run_id,
+            run_name=config.run_name,
+            provider=config.provider,
+            total_cases=len(case_ids),
+            completed=completed,
+            failed=failed,
+            quota_limited=quota_limited,
+            interrupted=interrupted,
+            unattempted=unattempted,
+            attempts=[dict(a) for a in attempts],
+        )
+
+    def recover_interrupted(self, run_id: int) -> int:
+        """Mark interrupted attempts and return count."""
+        return mark_interrupted_attempts(self.db, run_id)
+
+    def get_coverage(self, run_id: int) -> list[dict]:
+        """Get coverage matrix for a run."""
+        matrix = get_coverage_matrix(self.db, run_id)
+        return [dict(row) for row in matrix]
+
+    def export_results(self, run_id: int, output_path: str | Path):
+        """Export experiment results to JSON."""
+        run = self.db.execute("SELECT * FROM benchmark_runs WHERE id = ?", (run_id,)).fetchone()
+        attempts = get_run_attempts(self.db, run_id)
+        coverage = self.get_coverage(run_id)
+
+        export_data = {
+            "run": dict(run) if run else None,
+            "attempts": [dict(a) for a in attempts],
+            "coverage": coverage,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        with open(output_path, 'w') as f:
+            json.dump(export_data, f, indent=2)
+
+        print(f"Exported results to {output_path}")
+
+    def export_csv(self, run_id: int, output_path: str | Path):
+        """Export experiment results to CSV."""
+        import csv
+
+        attempts = get_run_attempts(self.db, run_id)
+
+        with open(output_path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "attempt_id", "run_id", "provider", "case_id", "context_condition",
+                "base_commit", "head_commit", "attempt_kind", "trigger_type",
+                "model", "plan", "status", "created_at", "started_at", "finished_at",
+                "raw_review", "error_message", "external_review_url",
+            ])
+
+            for a in attempts:
+                writer.writerow([
+                    a["id"], a["run_id"], a["provider"], a["case_id"],
+                    a["context_condition"], a["base_commit"], a["head_commit"],
+                    a["attempt_kind"], a["trigger_type"], a["model"], a["plan"],
+                    a["status"], a["created_at"], a["started_at"], a["finished_at"],
+                    a["raw_review"], a["error_message"], a["external_review_url"],
+                ])
+
+        print(f"Exported CSV to {output_path}")
+
+
+def create_experiment_config_from_env() -> ExperimentConfig:
+    """Create experiment configuration from environment variables."""
+    return ExperimentConfig(
+        run_name=os.environ.get("BENCHMARK_RUN_NAME", "benchmark-run"),
+        provider=os.environ.get("BENCHMARK_PROVIDER", "unknown"),
+        model=os.environ.get("BENCHMARK_MODEL"),
+        plan=os.environ.get("BENCHMARK_PLAN"),
+        context_condition=os.environ.get("BENCHMARK_CONTEXT", "code_only"),
+        trigger_type=os.environ.get("BENCHMARK_TRIGGER", "manual"),
+        repository_path=os.environ.get("BENCHMARK_REPO_PATH", "."),
+        notes=os.environ.get("BENCHMARK_NOTES", ""),
+    )
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) < 2:
+        print("Usage: python -m benchmark.experiment <command> [args]")
+        print("Commands: run, recover, coverage, export, export-csv")
+        sys.exit(1)
+
+    command = sys.argv[1]
+
+    with ExperimentRunner() as runner:
+        if command == "run":
+            if len(sys.argv) < 4:
+                print("Usage: python -m benchmark.experiment run <provider> <run_name> [case_ids...]")
+                sys.exit(1)
+
+            provider = sys.argv[2]
+            run_name = sys.argv[3]
+            case_ids = sys.argv[4:] if len(sys.argv) > 4 else None
+
+            # Import mock reviewer for testing
+            from benchmark.mock_reviewer import MockReviewer
+
+            config = ExperimentConfig(
+                run_name=run_name,
+                provider=provider,
+            )
+
+            result = runner.run_experiment(MockReviewer(), config, case_ids)
+            print(f"Run {result.run_id}: {result.completed}/{result.total_cases} completed")
+
+        elif command == "coverage":
+            if len(sys.argv) < 3:
+                print("Usage: python -m benchmark.experiment coverage <run_id>")
+                sys.exit(1)
+
+            run_id = int(sys.argv[2])
+            coverage = runner.get_coverage(run_id)
+            print(json.dumps(coverage, indent=2))
+
+        elif command == "export":
+            if len(sys.argv) < 4:
+                print("Usage: python -m benchmark.experiment export <run_id> <output.json>")
+                sys.exit(1)
+
+            run_id = int(sys.argv[2])
+            output = sys.argv[3]
+            runner.export_results(run_id, output)
+
+        elif command == "export-csv":
+            if len(sys.argv) < 4:
+                print("Usage: python -m benchmark.experiment export-csv <run_id> <output.csv>")
+                sys.exit(1)
+
+            run_id = int(sys.argv[2])
+            output = sys.argv[3]
+            runner.export_csv(run_id, output)
+
+        elif command == "recover":
+            if len(sys.argv) < 3:
+                print("Usage: python -m benchmark.experiment recover <run_id>")
+                sys.exit(1)
+
+            run_id = int(sys.argv[2])
+            count = runner.recover_interrupted(run_id)
+            print(f"Recovered {count} interrupted attempts")
+
+        else:
+            print(f"Unknown command: {command}")
+            sys.exit(1)

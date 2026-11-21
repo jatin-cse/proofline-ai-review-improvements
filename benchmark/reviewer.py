@@ -5,6 +5,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
+class QuotaExceededError(RuntimeError):
+    """Raised when an AI reviewer hits rate limits or quota exhaustion."""
+    pass
+
+
 @dataclass(frozen=True)
 class ReviewRequest:
     """Information a reviewer needs to inspect a code change."""

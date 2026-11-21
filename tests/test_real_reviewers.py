@@ -1,0 +1,467 @@
+"""Tests for real reviewer integrations."""
+
+import json
+import os
+import pytest
+
+from benchmark.real_reviewers import (
+    ReviewerConfig,
+    ManualImportReviewer,
+    GreptileReviewer,
+    CodeRabbitReviewer,
+    ProoflineReviewer,
+    BaseRealReviewer,
+    create_reviewer_from_env,
+)
+from benchmark.reviewer import ReviewRequest
+
+
+@pytest.fixture(autouse=True)
+def default_greptile_env(monkeypatch):
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    monkeypatch.setenv("GITHUB_TOKEN", "mock-gh-token")
+
+
+@pytest.fixture
+def review_request():
+    return ReviewRequest(
+        case_id="01",
+        repository_path=".",
+        base_commit="abc123",
+        head_commit="def456",
+    )
+
+
+def test_reviewer_config_get_api_key(monkeypatch):
+    config = ReviewerConfig(name="test", api_key_env="TEST_API_KEY")
+
+    monkeypatch.setenv("TEST_API_KEY", "secret-key-123")
+    assert config.get_api_key() == "secret-key-123"
+
+    monkeypatch.delenv("TEST_API_KEY", raising=False)
+    assert config.get_api_key() is None
+
+
+def test_manual_import_reviewer(review_request):
+    reviewer = ManualImportReviewer("greptile")
+
+    result = reviewer.import_review(
+        raw_review="This is a manual review.",
+        case_id="01",
+        base_commit="abc123",
+        head_commit="def456",
+        model="claude-3",
+        plan="free",
+        external_review_url="https://example.com/review/123",
+    )
+
+    assert result.raw_review == "This is a manual review."
+    assert result.model == "claude-3"
+    assert result.plan == "free"
+    assert result.external_review_url == "https://example.com/review/123"
+    assert result.metadata["imported"] is True
+    assert result.metadata["provider"] == "greptile"
+    assert result.metadata["import_method"] == "manual"
+
+    # Verify review() returns the cached review for this case
+    cached_review = reviewer.review(review_request)
+    assert cached_review == result
+
+
+def test_manual_import_reviewer_no_auto_execution(review_request):
+    reviewer = ManualImportReviewer("test")
+
+    with pytest.raises(NotImplementedError):
+        reviewer.review(review_request)
+
+
+def test_greptile_reviewer_requires_api_key(monkeypatch):
+    monkeypatch.delenv("GREPTILE_API_KEY", raising=False)
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+
+    with pytest.raises(ValueError, match="GREPTILE_API_KEY"):
+        GreptileReviewer(config)
+
+
+def test_coderabbit_reviewer_requires_api_key(monkeypatch):
+    monkeypatch.delenv("CODERABBIT_API_KEY", raising=False)
+
+    config = ReviewerConfig(name="coderabbit", api_key_env="CODERABBIT_API_KEY")
+
+    with pytest.raises(ValueError, match="CODERABBIT_API_KEY"):
+        CodeRabbitReviewer(config)
+
+
+def test_proofline_reviewer_requires_api_key(monkeypatch):
+    monkeypatch.delenv("PROOFLINE_API_KEY", raising=False)
+
+    config = ReviewerConfig(name="proofline", api_key_env="PROOFLINE_API_KEY")
+
+    with pytest.raises(ValueError, match="PROOFLINE_API_KEY"):
+        ProoflineReviewer(config)
+
+
+def test_create_reviewer_from_env_mock():
+    reviewer = create_reviewer_from_env("mock")
+    assert reviewer.name == "mock"
+
+
+def test_create_reviewer_from_env_manual():
+    reviewer = create_reviewer_from_env("manual:greptile")
+    assert isinstance(reviewer, ManualImportReviewer)
+    assert reviewer.provider_name == "greptile"
+
+
+def test_create_reviewer_from_env_unknown():
+    with pytest.raises(ValueError, match="Unknown provider"):
+        create_reviewer_from_env("nonexistent-provider")
+
+
+def test_create_reviewer_from_env_greptile_without_key(monkeypatch):
+    monkeypatch.delenv("GREPTILE_API_KEY", raising=False)
+
+    with pytest.raises(ValueError):
+        create_reviewer_from_env("greptile")
+
+
+def test_create_reviewer_from_env_greptile_with_key(monkeypatch):
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "test-org/test-repo")
+
+    reviewer = create_reviewer_from_env("greptile")
+    assert isinstance(reviewer, GreptileReviewer)
+
+
+def test_secrets_not_in_source():
+    """Verify no secrets are hardcoded in source files."""
+    import inspect
+    from benchmark import real_reviewers
+
+    source = inspect.getsource(real_reviewers)
+
+    # Should not contain actual API keys (just environment variable names)
+    assert "sk-" not in source
+    assert "ghp_" not in source
+    assert "Bearer " in source  # Should use env vars, not hardcoded tokens
+
+
+def test_greptile_request_construction(monkeypatch, review_request):
+    """Test Greptile query payload construction."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-abc")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "test-org/test-repo")
+    monkeypatch.setenv("GITHUB_TOKEN", "mock-gh-token")
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    endpoint, headers, payload = reviewer._build_request_payload(review_request)
+
+    assert endpoint == "https://api.greptile.com/v2/query"
+    assert headers["Authorization"] == "Bearer test-key-abc"
+    assert headers["X-GitHub-Token"] == "mock-gh-token"
+    assert headers["Content-Type"] == "application/json"
+    assert payload["sessionId"] == f"benchmark-{review_request.case_id}"
+    assert payload["stream"] is False
+    assert len(payload["repositories"]) == 1
+    assert payload["repositories"][0]["repository"] == "test-org/test-repo"
+    assert "abc123" in payload["messages"][0]["content"]
+    assert "def456" in payload["messages"][0]["content"]
+
+
+def test_greptile_response_parsing(monkeypatch, review_request):
+    """Test Greptile response parsing into ReviewResult."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-abc")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "test-org/test-repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", model="gpt-4o")
+    reviewer = GreptileReviewer(config)
+
+    mock_api_data = {
+        "message": "Potential bug identified at line 42: unchecked None dereference.",
+        "sources": [{"filepath": "src/main.py", "lineno": 42}],
+        "review_url": "https://greptile.com/review/123",
+        "plan": "team",
+    }
+
+    result = reviewer._parse_response(mock_api_data, review_request, latency_seconds=1.5)
+
+    assert result.raw_review == "Potential bug identified at line 42: unchecked None dereference."
+    assert result.model == "gpt-4o"
+    assert result.plan == "team"
+    assert result.external_review_url == "https://greptile.com/review/123"
+    assert result.metadata["provider"] == "greptile"
+    assert result.metadata["sources_count"] == 1
+    assert result.metadata["latency_seconds"] == 1.5
+
+
+def test_greptile_review_mocked_http(monkeypatch, review_request):
+    """Test Greptile review() execution with mocked requests HTTP call."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-abc")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "test-org/test-repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "message": "Mock Greptile review finding.",
+        "sources": [],
+    }
+    mock_resp.raise_for_status = MagicMock()
+
+    with patch("requests.post", return_value=mock_resp) as mock_post:
+        result = reviewer.review(review_request)
+        assert mock_post.called
+        assert result.raw_review == "Mock Greptile review finding."
+
+
+def test_coderabbit_review_raises_not_implemented(monkeypatch, review_request):
+    """Verify CodeRabbit clearly raises NotImplementedError directing to manual import."""
+    monkeypatch.setenv("CODERABBIT_API_KEY", "test-cr-key")
+    config = ReviewerConfig(name="coderabbit", api_key_env="CODERABBIT_API_KEY")
+    reviewer = CodeRabbitReviewer(config)
+
+    with pytest.raises(NotImplementedError, match="ManualImportReviewer"):
+        reviewer.review(review_request)
+
+
+def test_proofline_review_raises_not_implemented(monkeypatch, review_request):
+    """Verify Proofline clearly raises NotImplementedError directing to manual import."""
+    monkeypatch.setenv("PROOFLINE_API_KEY", "test-pl-key")
+    config = ReviewerConfig(name="proofline", api_key_env="PROOFLINE_API_KEY")
+    reviewer = ProoflineReviewer(config)
+
+    with pytest.raises(NotImplementedError, match="ManualImportReviewer"):
+        reviewer.review(review_request)
+
+
+def test_greptile_requires_explicit_repository(monkeypatch):
+    """Verify Greptile rejects missing or fallback repository configuration."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+
+    # Missing repository
+    monkeypatch.delenv("GREPTILE_REPOSITORY", raising=False)
+    with pytest.raises(ValueError, match="GREPTILE_REPOSITORY"):
+        GreptileReviewer(config)
+
+    # Placeholder repository "owner/repo"
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "owner/repo")
+    with pytest.raises(ValueError, match="GREPTILE_REPOSITORY"):
+        GreptileReviewer(config)
+
+
+def test_greptile_requires_explicit_branch(monkeypatch):
+    """Verify Greptile rejects missing or blank branch configuration."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+
+    # Missing branch
+    monkeypatch.delenv("GREPTILE_BRANCH", raising=False)
+    with pytest.raises(ValueError, match="GREPTILE_BRANCH"):
+        GreptileReviewer(config)
+
+    # Blank branch
+    monkeypatch.setenv("GREPTILE_BRANCH", "   ")
+    with pytest.raises(ValueError, match="GREPTILE_BRANCH"):
+        GreptileReviewer(config)
+
+
+def test_greptile_quota_limit_429(monkeypatch, review_request):
+    """Test Greptile quota limit (HTTP 429) raises QuotaExceededError and does not retry."""
+    from unittest.mock import MagicMock, patch
+    from benchmark.reviewer import QuotaExceededError
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "secret-bearer-token-xyz")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 429
+    mock_resp.text = "Rate limit reached for secret-bearer-token-xyz"
+
+    with patch("requests.post", return_value=mock_resp) as mock_post:
+        with pytest.raises(QuotaExceededError):
+            reviewer.review(review_request)
+        # Should not retry 429
+        assert mock_post.call_count == 1
+
+
+def test_greptile_transient_retry_success(monkeypatch, review_request):
+    """Test Greptile retries on server error (HTTP 500) and succeeds on subsequent attempt."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    fail_resp = MagicMock()
+    fail_resp.status_code = 500
+    fail_resp.raise_for_status.side_effect = Exception("Internal Server Error")
+
+    success_resp = MagicMock()
+    success_resp.status_code = 200
+    success_resp.json.return_value = {"message": "Success after retry"}
+    success_resp.raise_for_status = MagicMock()
+
+    with patch("requests.post", side_effect=[fail_resp, success_resp]) as mock_post, \
+         patch("time.sleep") as mock_sleep:
+        result = reviewer.review(review_request)
+        assert mock_post.call_count == 2
+        assert mock_sleep.called
+        assert result.raw_review == "Success after retry"
+
+
+def test_greptile_malformed_json_response(monkeypatch, review_request):
+    """Test Greptile handles malformed JSON responses safely."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.side_effect = ValueError("Invalid JSON")
+
+    with patch("requests.post", return_value=mock_resp):
+        with pytest.raises(RuntimeError, match="malformed JSON"):
+            reviewer.review(review_request)
+
+
+def test_greptile_secret_sanitization_in_errors(monkeypatch, review_request):
+    """Test API keys and tokens are never exposed in error messages."""
+    from unittest.mock import patch
+    import requests
+
+    secret_key = "super-secret-greptile-api-key-123"
+    github_token = "ghp_secretgithubtoken999"
+
+    monkeypatch.setenv("GREPTILE_API_KEY", secret_key)
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", github_token)
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    # Simulate connection error whose exception string might echo headers/request
+    req_exc = requests.exceptions.ConnectionError(f"Failed to connect using Bearer {secret_key} and token {github_token}")
+
+    with patch("requests.post", side_effect=req_exc):
+        with pytest.raises(RuntimeError) as exc_info:
+            reviewer.review(review_request)
+
+        err_str = str(exc_info.value)
+        assert secret_key not in err_str
+        assert github_token not in err_str
+        assert "[REDACTED]" in err_str
+
+
+def test_greptile_response_validation_non_dict(monkeypatch, review_request):
+    """Test Greptile response validation rejects non-dictionary JSON responses."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = ["not", "a", "dictionary"]
+
+    with patch("requests.post", return_value=mock_resp):
+        with pytest.raises(RuntimeError, match="non-dictionary JSON"):
+            reviewer.review(review_request)
+
+
+def test_greptile_response_validation_empty_message(monkeypatch, review_request):
+    """Test Greptile response validation rejects missing or empty message fields."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"message": "   "}
+
+    with patch("requests.post", return_value=mock_resp):
+        with pytest.raises(RuntimeError, match="missing, empty, or invalid 'message'"):
+            reviewer.review(review_request)
+
+
+def test_greptile_branch_configuration(monkeypatch, review_request):
+    """Test Greptile branch configuration is correctly included in request payload."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "release-v2")
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    _, _, payload = reviewer._build_request_payload(review_request)
+    assert payload["repositories"][0]["branch"] == "release-v2"
+
+
+def test_greptile_commit_diff_verified_metadata(monkeypatch, review_request):
+    """Test Greptile result metadata indicates commit diff is unverified (natural-language query)."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    data = {"message": "All good.", "sources": []}
+    result = reviewer._parse_response(data, review_request, latency_seconds=0.5)
+
+    assert result.metadata["commit_diff_verified"] is False
+
+
+def test_greptile_requires_explicit_github_token(monkeypatch):
+    """Verify Greptile rejects missing or blank GitHub token configuration."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+
+    # Missing GitHub token
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GREPTILE_GITHUB_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="GitHub token"):
+        GreptileReviewer(config)
+
+    # Blank GitHub token
+    monkeypatch.setenv("GITHUB_TOKEN", "   ")
+    with pytest.raises(ValueError, match="GitHub token"):
+        GreptileReviewer(config)
+
+
+def test_greptile_supports_both_github_token_env_vars(monkeypatch, review_request):
+    """Verify both GITHUB_TOKEN and GREPTILE_GITHUB_TOKEN are supported for X-GitHub-Token."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+
+    # Test GITHUB_TOKEN
+    monkeypatch.delenv("GREPTILE_GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-token-alpha")
+    reviewer1 = GreptileReviewer(config)
+    _, headers1, _ = reviewer1._build_request_payload(review_request)
+    assert headers1["X-GitHub-Token"] == "gh-token-alpha"
+
+    # Test GREPTILE_GITHUB_TOKEN
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GREPTILE_GITHUB_TOKEN", "gh-token-beta")
+    reviewer2 = GreptileReviewer(config)
+    _, headers2, _ = reviewer2._build_request_payload(review_request)
+    assert headers2["X-GitHub-Token"] == "gh-token-beta"
+
+

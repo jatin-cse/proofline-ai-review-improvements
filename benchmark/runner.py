@@ -3,6 +3,7 @@
 import json
 
 from benchmark.ledger import create_attempt, update_attempt_status
+from benchmark.reviewer import QuotaExceededError
 
 
 def run_review(
@@ -82,10 +83,13 @@ def run_review(
         )
 
     except Exception as error:
+        status = "failed"
+        if isinstance(error, QuotaExceededError) or "429" in str(error) or "quota" in str(error).lower() or "rate limit" in str(error).lower():
+            status = "quota_limited"
         update_attempt_status(
             connection,
             attempt_id,
-            "failed",
+            status,
             error_message=str(error),
         )
 

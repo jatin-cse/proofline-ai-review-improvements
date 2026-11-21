@@ -1,0 +1,159 @@
+"""Tests for the reporting module."""
+
+import json
+import os
+import tempfile
+
+import pytest
+
+from benchmark.database import connect_database, initialize_database
+from benchmark.mock_reviewer import MockReviewer
+from benchmark.experiment import ExperimentRunner, ExperimentConfig
+from benchmark.reporting import ReportGenerator, print_coverage_table
+from benchmark.grading import (
+    ReviewerFinding,
+    FindingGrade,
+    GradedFinding,
+    CaseGradingResult,
+)
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return str(tmp_path / "test_reporting.sqlite3")
+
+
+@pytest.fixture
+def run_with_attempts(db_path):
+    """Create a run with some completed attempts."""
+    runner = ExperimentRunner(db_path=db_path)
+    config = ExperimentConfig(run_name="Report Test", provider="mock")
+
+    result = runner.run_experiment(MockReviewer(), config)
+    runner.db.close()
+    return db_path, result.run_id
+
+
+def test_report_generator_init(db_path):
+    gen = ReportGenerator(db_path=db_path)
+    assert gen.db is not None
+    gen.db.close()
+
+
+def test_generate_report(run_with_attempts):
+    db_path, run_id = run_with_attempts
+
+    gen = ReportGenerator(db_path=db_path)
+    report = gen.generate_report(run_id)
+
+    assert report.run_id == run_id
+    assert report.run_name == "Report Test"
+    assert report.provider == "mock"
+    assert report.total_cases == 8
+    assert report.completed_cases == 8
+    assert report.failed_cases == 0
+    assert len(report.coverage_matrix) == 8
+    assert len(report.limitations) > 0
+    gen.db.close()
+
+
+def test_export_report_json(run_with_attempts, tmp_path):
+    db_path, run_id = run_with_attempts
+
+    gen = ReportGenerator(db_path=db_path)
+    output_path = tmp_path / "report.json"
+    gen.export_report_json(run_id, str(output_path))
+
+    assert output_path.exists()
+
+    with open(output_path) as f:
+        data = json.load(f)
+
+    assert "run_id" in data
+    assert "summary" in data
+    assert "coverage_matrix" in data
+    assert "limitations" in data
+    gen.db.close()
+
+
+def test_export_report_markdown(run_with_attempts, tmp_path):
+    db_path, run_id = run_with_attempts
+
+    gen = ReportGenerator(db_path=db_path)
+    output_path = tmp_path / "report.md"
+    gen.export_report_markdown(run_id, str(output_path))
+
+    assert output_path.exists()
+
+    content = output_path.read_text()
+    assert "Benchmark Experiment Report" in content
+    assert "Provider" in content
+    assert "mock" in content
+    assert "Coverage Matrix" in content
+    gen.db.close()
+
+
+def test_print_coverage_table(run_with_attempts, capsys):
+    db_path, run_id = run_with_attempts
+    print_coverage_table(run_id, db_path=db_path)
+
+    captured = capsys.readouterr()
+    assert "Coverage Matrix" in captured.out
+    assert "mock" in captured.out
+
+
+def test_graded_finding_properties():
+    rf = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Some finding",
+        title="Finding title",
+        description="Finding description",
+        severity="high",
+    )
+
+    gf = GradedFinding(
+        reviewer_finding=rf,
+        grade=FindingGrade.CORRECT,
+        matched_expected_id="01-01",
+        rationale="Matches expected",
+        grader="human",
+    )
+
+    assert gf.grade == FindingGrade.CORRECT
+    assert gf.matched_expected_id == "01-01"
+
+
+def test_case_grading_result_counts():
+    rf = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Finding",
+        title="Title",
+        description="Description",
+        severity="high",
+    )
+
+    gf = GradedFinding(
+        reviewer_finding=rf,
+        grade=FindingGrade.CORRECT,
+        rationale="Correct",
+    )
+
+    result = CaseGradingResult(
+        case_id="01",
+        provider="test",
+        attempt_id=1,
+        graded_findings=[gf],
+        total_expected=1,
+        total_reviewer_findings=1,
+    )
+
+    assert result.correct_count == 1
+    assert result.duplicate_count == 0
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
