@@ -204,6 +204,7 @@ def test_greptile_review_mocked_http(monkeypatch, review_request):
     reviewer = GreptileReviewer(config)
 
     mock_resp = MagicMock()
+    mock_resp.status_code = 200
     mock_resp.json.return_value = {
         "message": "Mock Greptile review finding.",
         "sources": [],
@@ -212,6 +213,7 @@ def test_greptile_review_mocked_http(monkeypatch, review_request):
 
     with patch("requests.post", return_value=mock_resp) as mock_post:
         result = reviewer.review(review_request)
+        assert mock_post.call_args.kwargs["allow_redirects"] is False
         assert mock_post.called
         assert result.raw_review == "Mock Greptile review finding."
 

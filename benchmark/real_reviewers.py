@@ -150,6 +150,10 @@ class GreptileReviewer(BaseRealReviewer):
                 "GREPTILE_API_KEY environment variable not set. "
                 "Get an API key from https://greptile.com/dashboard"
             )
+        if "\r" in api_key or "\n" in api_key:
+            raise ValueError(
+                "GREPTILE_API_KEY contains invalid HTTP header characters."
+            )
         repo = os.environ.get("GREPTILE_REPOSITORY")
         if not repo or repo == "owner/repo":
             raise ValueError(
@@ -270,11 +274,22 @@ class GreptileReviewer(BaseRealReviewer):
         if "cost" in data and isinstance(data["cost"], (int, float)):
             metadata["cost"] = data["cost"]
 
+        model = self.config.model or data.get("model") or "greptile"
+        plan = data.get("plan")
+        review_url = data.get("review_url") or data.get("url")
+
+        if not isinstance(model, str):
+            raise RuntimeError("Greptile API response 'model' must be a string.")
+        if plan is not None and not isinstance(plan, str):
+            raise RuntimeError("Greptile API response 'plan' must be a string.")
+        if review_url is not None and not isinstance(review_url, str):
+            raise RuntimeError("Greptile API response review URL must be a string.")
+
         return ReviewResult(
             raw_review=message.strip(),
-            model=self.config.model or data.get("model") or "greptile",
-            plan=data.get("plan"),
-            external_review_url=data.get("review_url") or data.get("url"),
+            model=model,
+            plan=plan,
+            external_review_url=review_url,
             metadata=metadata,
         )
 
@@ -297,8 +312,15 @@ class GreptileReviewer(BaseRealReviewer):
                     headers=headers,
                     json=payload,
                     timeout=120,
+                    allow_redirects=False,
                 )
                 latency_seconds = time.time() - start_time
+
+                if 300 <= response.status_code < 400:
+                    raise RuntimeError(
+                        f"Greptile API returned an unexpected redirect "
+                        f"(HTTP {response.status_code})."
+                    )
 
                 if response.status_code == 429:
                     raise QuotaExceededError("Greptile API quota/rate limit exceeded (HTTP 429).")

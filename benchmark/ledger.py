@@ -62,6 +62,14 @@ def create_attempt(
     attempt instead of creating a duplicate.
     """
 
+    provider = provider.strip() if isinstance(provider, str) else provider
+    case_id = case_id.strip() if isinstance(case_id, str) else case_id
+    idempotency_key = (
+        idempotency_key.strip()
+        if isinstance(idempotency_key, str)
+        else idempotency_key
+    )
+
     if attempt_kind not in ("initial", "retry", "repeat"):
         raise ValueError("Invalid attempt kind.")
 
@@ -119,10 +127,10 @@ def create_attempt(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    run_id, provider.strip(), case_id.strip(),
+                    run_id, provider, case_id,
                     context_condition, base_commit, head_commit,
                     attempt_kind, parent_attempt_id,
-                    idempotency_key.strip(), trigger_type,
+                    idempotency_key, trigger_type,
                     model, plan, settings_json,
                 ),
             )
@@ -136,7 +144,7 @@ def create_attempt(
             FROM benchmark_attempts
             WHERE run_id = ? AND idempotency_key = ?
             """,
-            (run_id, idempotency_key.strip()),
+            (run_id, idempotency_key),
         ).fetchone()
 
         if existing is not None:
@@ -170,7 +178,8 @@ def update_attempt_status(
     }:
         raise ValueError("Invalid attempt status.")
 
-    with connection:
+    connection.execute("BEGIN IMMEDIATE")
+    try:
         attempt = connection.execute(
             "SELECT status FROM benchmark_attempts WHERE id = ?",
             (attempt_id,),
@@ -183,7 +192,6 @@ def update_attempt_status(
 
         if new_status != old_status:
             allowed = ALLOWED_TRANSITIONS.get(old_status, set())
-
             if new_status not in allowed:
                 raise ValueError(
                     f"Cannot change attempt status from "
@@ -212,7 +220,7 @@ def update_attempt_status(
                 UPDATE benchmark_attempts
                 SET status = ?,
                     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                    raw_review = COALESCE(?, raw_review),
+                    raw_review = COALESCE(raw_review, ?),
                     error_message = ?,
                     external_review_url = COALESCE(?, external_review_url)
                 WHERE id = ?
@@ -228,6 +236,11 @@ def update_attempt_status(
                 "UPDATE benchmark_attempts SET status = ? WHERE id = ?",
                 (new_status, attempt_id),
             )
+
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
 
 
 def mark_interrupted_attempts(connection, run_id):

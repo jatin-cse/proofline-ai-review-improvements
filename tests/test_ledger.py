@@ -211,3 +211,40 @@ def test_coverage_matrix_shows_unattempted_cases(db):
     assert second_case["case_id"] == "02"
     assert second_case["total_attempts"] == 0
     assert second_case["not_started"] is True
+
+def test_repeated_completion_does_not_overwrite_existing_review(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    update_attempt_status(db, attempt_id, "running")
+    update_attempt_status(
+        db, attempt_id, "completed", raw_review="Original review."
+    )
+    update_attempt_status(
+        db, attempt_id, "completed", raw_review="Replacement review."
+    )
+
+    assert get_attempt(db, attempt_id)["raw_review"] == "Original review."
+
+
+def test_retry_parent_validation_uses_normalized_identifiers(db):
+    run_id = create_test_run(db)
+
+    parent_id = create_attempt(
+        db, run_id, "test-provider", "01", "parent-key"
+    )
+
+    retry_id = create_attempt(
+        db,
+        run_id,
+        " test-provider ",
+        " 01 ",
+        " retry-key ",
+        attempt_kind="retry",
+        parent_attempt_id=parent_id,
+    )
+
+    retry = get_attempt(db, retry_id)
+    assert retry["provider"] == "test-provider"
+    assert retry["case_id"] == "01"
+    assert retry["idempotency_key"] == "retry-key"
