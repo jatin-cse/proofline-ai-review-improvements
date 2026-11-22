@@ -288,10 +288,20 @@ def update_attempt_status(
         if attempt is None:
             raise ValueError("Attempt does not exist.")
 
-        # Enforce worker ownership or explicit administrative override if worker is assigned or transitioning from interrupted to running
+        old_status = attempt["status"]
+
+        if new_status != old_status:
+            allowed = ALLOWED_TRANSITIONS.get(old_status, set())
+            if new_status not in allowed:
+                raise ValueError(
+                    f"Cannot change attempt status from "
+                    f"{old_status} to {new_status}."
+                )
+
+        # Enforce worker ownership or explicit administrative override if worker is assigned or lease was generated
         requires_auth = (
             attempt["worker_id"] is not None
-            or (attempt["status"] == "interrupted" and new_status == "running")
+            or attempt["lease_generation"] > 0
         )
 
         if requires_auth and new_status in {"completed", "failed", "quota_limited", "interrupted", "running"}:
@@ -307,15 +317,14 @@ def update_attempt_status(
                         "are required for worker-owned transitions unless an explicit administrative override is provided."
                     )
 
-                # If the attempt is currently unowned (worker_id is None) and a transition
-                # to 'running' is requested without override, it's an unauthorized claim.
-                # Unowned attempts (like 'interrupted') must be claimed via claim_attempt for running status.
-                if attempt["worker_id"] is None and new_status == "running":
+                # If the attempt is currently unowned (worker_id is None), e.g. after recovery/interruption,
+                # a direct worker status update without re-claiming is unauthorized.
+                if attempt["worker_id"] is None:
                     connection.rollback()
                     return False
 
                 # For transitions of already owned attempts, worker_id and lease_generation must match.
-                if attempt["worker_id"] is not None and attempt["worker_id"] != worker_id:
+                if attempt["worker_id"] != worker_id:
                     connection.rollback()
                     return False
                 if attempt["lease_generation"] != lease_generation:
@@ -326,16 +335,6 @@ def update_attempt_status(
                     if attempt["lease_expires_at"] < current_time:
                         connection.rollback()
                         return False
-
-        old_status = attempt["status"]
-
-        if new_status != old_status:
-            allowed = ALLOWED_TRANSITIONS.get(old_status, set())
-            if new_status not in allowed:
-                raise ValueError(
-                    f"Cannot change attempt status from "
-                    f"{old_status} to {new_status}."
-                )
 
         if new_status == "running":
             connection.execute(

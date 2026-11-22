@@ -133,6 +133,13 @@ def main(argv=None):
     grading_parser.add_argument("--export-review", help="Path to export review file template.")
     grading_parser.add_argument("--decisions", help="Path to human-edited decisions JSON file.")
 
+    template_parser = subparsers.add_parser(
+        "create-answer-key-template",
+        help="Create a template answer key file.",
+    )
+    template_parser.add_argument("--output", required=True, help="Path to output answer key JSON file.")
+    template_parser.add_argument("--force", action="store_true", help="Overwrite existing answer key file if it exists.")
+
     args = parser.parse_args(argv)
 
     db = connect_database(args.db)
@@ -264,6 +271,15 @@ def main(argv=None):
                     [dict(row) for row in rows],
                     indent=2,
                 ))
+
+        elif args.command == "create-answer-key-template":
+            from benchmark.grading import create_answer_key_template
+            try:
+                create_answer_key_template(args.output, force=args.force)
+            except FileExistsError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            return 0
 
         elif args.command == "grading":
             import os

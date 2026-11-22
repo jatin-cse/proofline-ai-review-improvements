@@ -168,7 +168,6 @@ def run_review(
         if heartbeat_mgr.ownership_lost.is_set():
             raise RuntimeError("Lease ownership lost during review execution.")
 
-        # Serialize metadata before marking the attempt completed.
         metadata_json = json.dumps(
             result.metadata,
             sort_keys=True,
@@ -177,14 +176,15 @@ def run_review(
 
         connection.execute("BEGIN IMMEDIATE")
         try:
-            # Verify ownership and lease expiration before writing results
             current_time = connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]
             row = connection.execute(
-                "SELECT worker_id, lease_generation, lease_expires_at FROM benchmark_attempts WHERE id = ?",
+                "SELECT status, worker_id, lease_generation, lease_expires_at FROM benchmark_attempts WHERE id = ?",
                 (attempt_id,),
             ).fetchone()
             if (
-                row["worker_id"] != worker_id
+                row is None
+                or row["status"] != "running"
+                or row["worker_id"] != worker_id
                 or row["lease_generation"] != lease_generation
                 or row["lease_expires_at"] is None
                 or row["lease_expires_at"] < current_time
@@ -192,37 +192,42 @@ def run_review(
                 connection.rollback()
                 raise RuntimeError("Ownership lost or lease expired prior to result persistence.")
 
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE benchmark_attempts
-                SET model = COALESCE(?, model),
+                SET status = 'completed',
+                    model = COALESCE(?, model),
                     plan = COALESCE(?, plan),
-                    result_metadata_json = ?
+                    result_metadata_json = ?,
+                    raw_review = COALESCE(raw_review, ?),
+                    external_review_url = COALESCE(external_review_url, ?),
+                    finished_at = COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    worker_id = NULL,
+                    lease_expires_at = NULL
                 WHERE id = ?
+                  AND worker_id = ?
+                  AND lease_generation = ?
+                  AND status = 'running'
+                  AND lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 """,
                 (
                     result.model,
                     result.plan,
                     metadata_json,
+                    result.raw_review,
+                    result.external_review_url,
                     attempt_id,
+                    worker_id,
+                    lease_generation,
                 ),
             )
+            if cursor.rowcount == 0:
+                connection.rollback()
+                raise RuntimeError("Failed to update status and persist results: ownership lost or lease expired.")
             connection.commit()
         except Exception:
             connection.rollback()
             raise
-
-        updated = update_attempt_status(
-            connection,
-            attempt_id,
-            "completed",
-            raw_review=result.raw_review,
-            external_review_url=result.external_review_url,
-            worker_id=worker_id,
-            lease_generation=lease_generation,
-        )
-        if not updated:
-            raise RuntimeError("Failed to update status: ownership lost.")
 
     except Exception as error:
         primary_exc = error

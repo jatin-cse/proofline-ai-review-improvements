@@ -138,11 +138,27 @@ class GradingEngine:
         # First pass: match reviewer findings to expected findings
         for idx, rf in enumerate(reviewer_findings):
             match = self._find_match(rf, expected, matched_expected_ids)
-            if match:
+
+            if idx in finding_grades_override:
+                grade = finding_grades_override[idx]
+                if grade == FindingGrade.CORRECT:
+                    rationale = "Verified correct by human grader"
+                    if match:
+                        matched_expected_ids.add(match.finding_id)
+                elif grade == FindingGrade.DUPLICATE:
+                    rationale = "Marked duplicate by human grader"
+                elif grade == FindingGrade.UNEXPECTED_VALID:
+                    rationale = "Verified valid by human grader (unexpected valid finding not in answer key)"
+                else:
+                    rationale = "Marked unsupported or rejected by human grader"
+                finding_grader = "human"
+                matched_expected_id_val = match.finding_id if match and grade == FindingGrade.CORRECT else None
+            elif match:
                 grade = FindingGrade.CORRECT
                 matched_expected_ids.add(match.finding_id)
                 rationale = f"Matches expected finding '{match.finding_id}': {match.title}"
                 finding_grader = "automated"
+                matched_expected_id_val = match.finding_id
             else:
                 # Check if it's a duplicate of another reviewer finding
                 is_duplicate = any(
@@ -154,32 +170,24 @@ class GradingEngine:
                     grade = FindingGrade.DUPLICATE
                     rationale = "Duplicate of another finding in this review"
                     finding_grader = "automated"
-                elif idx in finding_grades_override:
-                    grade = finding_grades_override[idx]
-                    if grade == FindingGrade.CORRECT:
-                        rationale = "Verified correct by human grader"
-                    elif grade == FindingGrade.DUPLICATE:
-                        rationale = "Marked duplicate by human grader"
-                    elif grade == FindingGrade.UNEXPECTED_VALID:
-                        rationale = "Verified valid by human grader (unexpected valid finding not in answer key)"
-                    else:
-                        rationale = "Marked unsupported by human grader"
-                    finding_grader = "human"
+                    matched_expected_id_val = None
                 elif idx in unexpected_valid_indices:
                     grade = FindingGrade.UNEXPECTED_VALID
                     rationale = "Verified valid by human grader (unexpected valid finding not in answer key)"
-                    finding_grader = grader
+                    finding_grader = "human"
+                    matched_expected_id_val = None
                 else:
                     grade = FindingGrade.UNSUPPORTED
                     rationale = "No matching expected finding; unverified or unsupported"
                     finding_grader = "human"
+                    matched_expected_id_val = None
 
             graded.append(GradedFinding(
                 reviewer_finding=rf,
                 grade=grade,
-                matched_expected_id=match.finding_id if match else None,
+                matched_expected_id=matched_expected_id_val,
                 rationale=rationale,
-                grader=grader if grader != "human" else finding_grader,
+                grader=finding_grader,
             ))
 
         # Find missed expected findings
@@ -225,8 +233,12 @@ class GradingEngine:
         return len(common) >= 3
 
 
-def create_answer_key_template(output_path: str | Path):
+def create_answer_key_template(output_path: str | Path, force: bool = False):
     """Create a template answer key file for the 8 cases."""
+    path = Path(output_path)
+    if path.exists() and not force:
+        raise FileExistsError(f"Answer key file already exists at {path}. Use force=True to overwrite.")
+
     template = {
         "01": [
             {

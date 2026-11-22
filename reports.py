@@ -50,12 +50,26 @@ def history(db, limit, cursor=None):
     return HistoryPage(rows[:limit], next_cursor)
 
 
+def _sanitize_csv_value(value):
+    if value is None:
+        return ""
+    str_val = str(value)
+    stripped = str_val.lstrip()
+    if stripped and stripped[0] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + str_val
+    return str_val
+
+
 def write_export(db, output):
     writer = csv.writer(output)
     writer.writerow(["id", "report", "scheduled_at"])
     rows = db.execute("SELECT id, report, scheduled_at FROM deliveries ORDER BY id").fetchall()
     for row in rows:
-        writer.writerow(row)
+        writer.writerow([
+            _sanitize_csv_value(row[0]),
+            _sanitize_csv_value(row[1]),
+            _sanitize_csv_value(row[2]),
+        ])
 
 
 def export_to_sink(db, send):

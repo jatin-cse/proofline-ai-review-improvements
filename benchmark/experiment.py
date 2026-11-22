@@ -211,12 +211,14 @@ class ExperimentRunner:
                 else:
                     raise RuntimeError(msg) from cleanup_error
 
-    def prepare_case_commits(self, config: ExperimentConfig) -> dict[str, str]:
-        """Prepare head commits for all cases by applying patches."""
+    def prepare_case_commits(self, config: ExperimentConfig, case_ids: list[str] | None = None) -> dict[str, str]:
+        """Prepare head commits for all or selected cases by applying patches."""
         base_commit = self.get_base_commit()
         head_commits = {}
 
-        for case_id in [f"{i:02d}" for i in range(1, 9)]:
+        target_cases = case_ids if case_ids is not None else [f"{i:02d}" for i in range(1, 9)]
+
+        for case_id in target_cases:
             if case_id in config.head_commits:
                 head_commits[case_id] = config.head_commits[case_id]
             else:
@@ -255,6 +257,7 @@ class ExperimentRunner:
         head_commit: str,
         idempotency_key: str,
         trigger_type: str = "manual",
+        context_condition: str = "code_only",
     ) -> int:
         """Run a single case through the reviewer."""
         request = ReviewRequest(
@@ -262,7 +265,7 @@ class ExperimentRunner:
             repository_path=".",
             base_commit=base_commit,
             head_commit=head_commit,
-            context_condition="code_only",
+            context_condition=context_condition,
         )
 
         attempt_id = run_review(
@@ -298,20 +301,20 @@ class ExperimentRunner:
         if not config.base_commit:
             config.base_commit = self.get_base_commit()
 
+        # Determine which cases to run
+        if case_ids is None:
+            case_ids = [f"{i:02d}" for i in range(1, 9)]
+
         # Determine head commits:
         if config.head_commits:
             head_commits = dict(config.head_commits)
         elif skip_git_commits:
             head_commits = {}
         else:
-            head_commits = self.prepare_case_commits(config)
+            head_commits = self.prepare_case_commits(config, case_ids=case_ids)
 
         # Create the run
         run_id = self.create_run(config)
-
-        # Determine which cases to run
-        if case_ids is None:
-            case_ids = [f"{i:02d}" for i in range(1, 9)]
 
         # Run each case
         for case_id in case_ids:
@@ -328,6 +331,7 @@ class ExperimentRunner:
                 head_commit=head_commit,
                 idempotency_key=idempotency_key,
                 trigger_type=config.trigger_type,
+                context_condition=config.context_condition,
             )
 
         # Generate result summary
@@ -381,10 +385,11 @@ class ExperimentRunner:
     def export_csv(self, run_id: int, output_path: str | Path):
         """Export experiment results to CSV."""
         import csv
+        from benchmark.reporting import _sanitize_csv_value
 
         attempts = get_run_attempts(self.db, run_id)
 
-        with open(output_path, 'w', newline='') as f:
+        with open(output_path, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             writer.writerow([
                 "attempt_id", "run_id", "provider", "case_id", "context_condition",
@@ -395,11 +400,24 @@ class ExperimentRunner:
 
             for a in attempts:
                 writer.writerow([
-                    a["id"], a["run_id"], a["provider"], a["case_id"],
-                    a["context_condition"], a["base_commit"], a["head_commit"],
-                    a["attempt_kind"], a["trigger_type"], a["model"], a["plan"],
-                    a["status"], a["created_at"], a["started_at"], a["finished_at"],
-                    a["raw_review"], a["error_message"], a["external_review_url"],
+                    _sanitize_csv_value(a["id"]),
+                    _sanitize_csv_value(a["run_id"]),
+                    _sanitize_csv_value(a["provider"]),
+                    _sanitize_csv_value(a["case_id"]),
+                    _sanitize_csv_value(a["context_condition"]),
+                    _sanitize_csv_value(a["base_commit"]),
+                    _sanitize_csv_value(a["head_commit"]),
+                    _sanitize_csv_value(a["attempt_kind"]),
+                    _sanitize_csv_value(a["trigger_type"]),
+                    _sanitize_csv_value(a["model"]),
+                    _sanitize_csv_value(a["plan"]),
+                    _sanitize_csv_value(a["status"]),
+                    _sanitize_csv_value(a["created_at"]),
+                    _sanitize_csv_value(a["started_at"]),
+                    _sanitize_csv_value(a["finished_at"]),
+                    _sanitize_csv_value(a["raw_review"]),
+                    _sanitize_csv_value(a["error_message"]),
+                    _sanitize_csv_value(a["external_review_url"]),
                 ])
 
         print(f"Exported CSV to {output_path}")

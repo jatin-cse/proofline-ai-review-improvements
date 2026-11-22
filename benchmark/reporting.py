@@ -535,9 +535,15 @@ class ReportGenerator:
                     raise ValueError(f"Run {run_id} not found")
                 for a in get_run_attempts(self.db, run_id):
                     writer.writerow([
-                        run_id, run["name"], a["provider"], a["case_id"],
-                        a["id"], a["status"], a["model"] or "",
-                        a["attempt_kind"], a["external_review_url"] or "",
+                        _sanitize_csv_value(run_id),
+                        _sanitize_csv_value(run["name"]),
+                        _sanitize_csv_value(a["provider"]),
+                        _sanitize_csv_value(a["case_id"]),
+                        _sanitize_csv_value(a["id"]),
+                        _sanitize_csv_value(a["status"]),
+                        _sanitize_csv_value(a["model"] or ""),
+                        _sanitize_csv_value(a["attempt_kind"]),
+                        _sanitize_csv_value(a["external_review_url"] or ""),
                     ])
 
         print(f"Exported comparison CSV to {output_path}")
