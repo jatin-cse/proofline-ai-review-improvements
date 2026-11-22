@@ -58,10 +58,34 @@ class SafeRedirectSession(requests.Session):
                 prepared_request.headers.pop("Authorization", None)
                 prepared_request.headers.pop("X-GitHub-Token", None)
 
-            # Validate redirect destination against allowlist
-            if p2.netloc.lower() not in self.allowed_redirect_origins:
+            scheme1 = p1.scheme.lower()
+            scheme2 = p2.scheme.lower()
+
+            if scheme2 != "https":
+                raise requests.exceptions.HTTPError(f"Redirect to non-HTTPS scheme rejected: {scheme2}")
+
+            if scheme1 == "https" and scheme2 == "http":
+                raise requests.exceptions.HTTPError("HTTPS-to-HTTP downgrade redirect rejected.")
+
+            try:
+                port = p2.port
+            except (ValueError, TypeError, OverflowError) as e:
+                raise requests.exceptions.HTTPError(f"Malformed redirect port: {e}") from e
+
+            if port is not None and port != 443:
+                raise requests.exceptions.HTTPError(f"Redirect port must be 443, got {port}")
+
+            try:
+                hostname = p2.hostname
+            except (ValueError, TypeError) as e:
+                raise requests.exceptions.HTTPError(f"Malformed redirect hostname: {e}") from e
+
+            if not hostname:
+                raise requests.exceptions.HTTPError("Redirect destination missing hostname.")
+
+            if hostname.lower() not in self.allowed_redirect_origins:
                 raise requests.exceptions.HTTPError(
-                    f"Redirect to untrusted origin: {p2.netloc}. "
+                    f"Redirect to untrusted origin: {hostname}. "
                     f"Allowed origins: {self.allowed_redirect_origins}"
                 )
 

@@ -889,6 +889,66 @@ def test_safe_redirect_session_actual_redirect_untrusted():
         session.post("https://api.greptile.com/v2/query", json={})
 
 
+def test_safe_redirect_session_downgrade_rejected():
+    from benchmark.real_reviewers import SafeRedirectSession
+    import requests
+    from requests.adapters import BaseAdapter
+    from requests import Response
+    from unittest.mock import MagicMock
+
+    class DowngradeAdapter(BaseAdapter):
+        def send(self, request, **kwargs):
+            resp = Response()
+            resp.status_code = 302
+            resp.url = request.url
+            resp.request = request
+            resp.headers['Location'] = 'http://api.greptile.com/v2/query'
+            resp.raw = MagicMock()
+            return resp
+
+        def close(self):
+            pass
+
+    session = SafeRedirectSession(
+        initial_origin="https://api.greptile.com/v2/query",
+        allowed_redirect_origins={"api.greptile.com"}
+    )
+    session.mount("https://", DowngradeAdapter())
+
+    with pytest.raises(requests.exceptions.HTTPError, match="non-HTTPS scheme"):
+        session.post("https://api.greptile.com/v2/query", json={})
+
+
+def test_safe_redirect_session_invalid_port_rejected():
+    from benchmark.real_reviewers import SafeRedirectSession
+    import requests
+    from requests.adapters import BaseAdapter
+    from requests import Response
+    from unittest.mock import MagicMock
+
+    class PortAdapter(BaseAdapter):
+        def send(self, request, **kwargs):
+            resp = Response()
+            resp.status_code = 302
+            resp.url = request.url
+            resp.request = request
+            resp.headers['Location'] = 'https://api.greptile.com:8443/v2/query'
+            resp.raw = MagicMock()
+            return resp
+
+        def close(self):
+            pass
+
+    session = SafeRedirectSession(
+        initial_origin="https://api.greptile.com/v2/query",
+        allowed_redirect_origins={"api.greptile.com"}
+    )
+    session.mount("https://", PortAdapter())
+
+    with pytest.raises(requests.exceptions.HTTPError, match="Redirect port must be 443"):
+        session.post("https://api.greptile.com/v2/query", json={})
+
+
 def test_safe_redirect_session_actual_cross_origin_credential_stripping():
     from benchmark.real_reviewers import SafeRedirectSession
     import requests

@@ -522,6 +522,21 @@ def test_renew_lease_success_and_stale_rejection(db):
     assert renew_lease(db, attempt_id, "worker-1", gen - 99) is False
 
 
+def test_renew_lease_rejects_expired_lease(db):
+    """Verify that attempting to renew an already expired lease returns False."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    _, gen = claim_attempt(db, attempt_id, "worker-1")
+
+    # Force lease to be expired in the past
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?", (attempt_id,))
+    db.commit()
+
+    success = renew_lease(db, attempt_id, "worker-1", gen)
+    assert success is False
+
+
 def test_expired_lease_recovery_vs_active_preservation(db):
     """Test items 8 & 9: Expired lease recovery and active lease preservation."""
     run_id = create_test_run(db)
@@ -609,8 +624,8 @@ def test_recovery_versus_renewal_race(db):
     attempt_id = create_test_attempt(db, run_id)
 
     _, gen = claim_attempt(db, attempt_id, "worker-1")
-    # Set lease to expire right now
-    db.execute("UPDATE benchmark_attempts SET lease_expires_at = datetime('now', '-1 second') WHERE id = ?", (attempt_id,))
+    # Set lease to expire in the near future (active lease)
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+5 seconds') WHERE id = ?", (attempt_id,))
     db.commit()
 
     # If renewal runs and commits first, lease is extended and recovery finds 0 expired.

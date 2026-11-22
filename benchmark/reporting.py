@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from benchmark.database import connect_database, initialize_database
 from benchmark.ledger import get_run, get_run_attempts, get_coverage_matrix

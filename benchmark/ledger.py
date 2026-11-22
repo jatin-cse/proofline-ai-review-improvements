@@ -235,7 +235,7 @@ def claim_attempt(connection, attempt_id, worker_id, lease_duration_seconds=300)
 
 
 def renew_lease(connection, attempt_id, worker_id, lease_generation, lease_duration_seconds=300):
-    """Renew the lease for an attempt if ownership matches."""
+    """Renew the lease for an attempt if ownership matches and lease is not expired."""
     connection.execute("BEGIN IMMEDIATE")
     try:
         cursor = connection.execute(
@@ -246,6 +246,7 @@ def renew_lease(connection, attempt_id, worker_id, lease_generation, lease_durat
               AND worker_id = ?
               AND lease_generation = ?
               AND status = 'running'
+              AND lease_expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             """,
             (lease_duration_seconds, attempt_id, worker_id, lease_generation),
         )
