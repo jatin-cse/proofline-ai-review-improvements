@@ -126,6 +126,27 @@ def initialize_database(connection):
         );
         """)
 
+        runs_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(benchmark_runs)"
+            ).fetchall()
+        }
+
+        required_runs_columns = {
+            "protocol_version": "TEXT NOT NULL DEFAULT '1'",
+            "status": "TEXT NOT NULL DEFAULT 'planned'",
+            "config_json": "TEXT NOT NULL DEFAULT '{}'",
+            "created_at": "TEXT NOT NULL DEFAULT ''",
+            "notes": "TEXT",
+        }
+
+        for col_name, col_def in required_runs_columns.items():
+            if col_name not in runs_columns:
+                connection.execute(
+                    f"ALTER TABLE benchmark_runs ADD COLUMN {col_name} {col_def}"
+                )
+
         connection.execute("""
         CREATE TABLE IF NOT EXISTS benchmark_attempts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +195,33 @@ def initialize_database(connection):
                 )
 
         connection.executescript(SCHEMA)
+
+        # Check for existing duplicate (run_id, idempotency_key) groups before creating unique index
+        duplicates = connection.execute(
+            """
+            SELECT run_id, idempotency_key, COUNT(*) as cnt
+            FROM benchmark_attempts
+            GROUP BY run_id, idempotency_key
+            HAVING cnt > 1
+            """
+        ).fetchall()
+
+        if duplicates:
+            conflict_info = ", ".join(
+                f"(run_id={d['run_id']}, idempotency_key='{d['idempotency_key']}', count={d['cnt']})"
+                for d in duplicates
+            )
+            raise ValueError(
+                "Cannot apply unique constraint on benchmark_attempts(run_id, idempotency_key): "
+                f"pre-existing duplicate records found: {conflict_info}"
+            )
+
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_run_idempotency
+            ON benchmark_attempts(run_id, idempotency_key)
+            """
+        )
 
         # Handle legacy running attempts with NULL lease expiration: assign a 5-minute grace period
         connection.execute(

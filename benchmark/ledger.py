@@ -142,7 +142,8 @@ def create_attempt(
         # A duplicate key means the same trigger was already processed.
         existing = connection.execute(
             """
-            SELECT id, provider, case_id, context_condition, base_commit, head_commit
+            SELECT id, provider, case_id, context_condition, base_commit, head_commit,
+                   attempt_kind, parent_attempt_id, trigger_type, model, plan, settings_json
             FROM benchmark_attempts
             WHERE run_id = ? AND idempotency_key = ?
             """,
@@ -150,16 +151,35 @@ def create_attempt(
         ).fetchone()
 
         if existing is not None:
+            try:
+                existing_settings = json.loads(existing["settings_json"] or "{}")
+            except Exception:
+                existing_settings = {}
+            try:
+                new_settings = json.loads(settings_json or "{}")
+            except Exception:
+                new_settings = {}
+
+            norm_existing_settings = json.dumps(existing_settings, sort_keys=True, default=json_default)
+            norm_new_settings = json.dumps(new_settings, sort_keys=True, default=json_default)
+
             if (
                 existing["provider"] != provider
                 or existing["case_id"] != case_id
                 or existing["context_condition"] != context_condition
                 or existing["base_commit"] != base_commit
                 or existing["head_commit"] != head_commit
+                or existing["attempt_kind"] != attempt_kind
+                or existing["parent_attempt_id"] != parent_attempt_id
+                or existing["trigger_type"] != trigger_type
+                or (model is not None and existing["model"] is not None and existing["model"] != model)
+                or (plan is not None and existing["plan"] is not None and existing["plan"] != plan)
+                or norm_existing_settings != norm_new_settings
             ):
                 raise ValueError(
-                    "Idempotency key collision with differing parameters "
-                    "(provider, case_id, context_condition, base_commit, or head_commit)."
+                    "Idempotency key collision with differing execution parameters "
+                    "(provider, case_id, context_condition, base_commit, head_commit, "
+                    "attempt_kind, parent_attempt_id, trigger_type, model, plan, or settings)."
                 )
             return existing["id"]
 
@@ -246,8 +266,10 @@ def update_attempt_status(
     external_review_url=None,
     worker_id=None,
     lease_generation=None,
+    override=False,
+    reason=None,
 ):
-    """Change an attempt's status with optional ownership validation."""
+    """Change an attempt's status with mandatory worker ownership or explicit administrative override."""
 
     if new_status not in {
         "queued", "running", "completed", "failed",
@@ -258,19 +280,36 @@ def update_attempt_status(
     connection.execute("BEGIN IMMEDIATE")
     try:
         attempt = connection.execute(
-            "SELECT status, worker_id, lease_generation FROM benchmark_attempts WHERE id = ?",
+            "SELECT status, worker_id, lease_generation, lease_expires_at FROM benchmark_attempts WHERE id = ?",
             (attempt_id,),
         ).fetchone()
 
         if attempt is None:
             raise ValueError("Attempt does not exist.")
 
-        # Verify ownership if worker_id and lease_generation are provided during terminal/active updates
-        if worker_id is not None and lease_generation is not None:
-            if new_status in {"completed", "failed", "quota_limited", "interrupted"}:
-                if attempt["worker_id"] != worker_id or attempt["lease_generation"] != lease_generation:
-                    connection.rollback()
-                    return False
+        # Enforce worker ownership or explicit administrative override for terminal transitions if worker is assigned
+        if new_status in {"completed", "failed", "quota_limited", "interrupted"}:
+            if attempt["worker_id"] is not None:
+                if override:
+                    if not reason or not isinstance(reason, str) or not reason.strip():
+                        raise ValueError("Administrative override requires a nonempty reason.")
+                    audit_prefix = f"[ADMIN OVERRIDE: {reason.strip()}] "
+                    error_message = audit_prefix + (error_message or "")
+                else:
+                    if worker_id is None or lease_generation is None:
+                        raise ValueError(
+                            "Unauthorized status update: valid worker_id and lease_generation "
+                            "are required for worker-owned terminal transitions unless an explicit administrative override is provided."
+                        )
+                    current_time = connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]
+                    if (
+                        attempt["worker_id"] != worker_id
+                        or attempt["lease_generation"] != lease_generation
+                        or attempt["lease_expires_at"] is None
+                        or attempt["lease_expires_at"] < current_time
+                    ):
+                        connection.rollback()
+                        return False
 
         old_status = attempt["status"]
 

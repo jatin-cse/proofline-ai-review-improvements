@@ -101,6 +101,10 @@ def main(argv=None):
     status_parser.add_argument("--review")
     status_parser.add_argument("--error")
     status_parser.add_argument("--url")
+    status_parser.add_argument("--worker-id")
+    status_parser.add_argument("--lease-generation", type=int)
+    status_parser.add_argument("--override", action="store_true")
+    status_parser.add_argument("--reason")
 
     coverage_parser = subparsers.add_parser(
         "coverage",
@@ -218,14 +222,25 @@ def main(argv=None):
                 return 1
 
         elif args.command == "set-status":
-            update_attempt_status(
-                db,
-                args.attempt_id,
-                args.status,
-                raw_review=args.review,
-                error_message=args.error,
-                external_review_url=args.url,
-            )
+            try:
+                success = update_attempt_status(
+                    db,
+                    args.attempt_id,
+                    args.status,
+                    raw_review=args.review,
+                    error_message=args.error,
+                    external_review_url=args.url,
+                    worker_id=args.worker_id,
+                    lease_generation=args.lease_generation,
+                    override=args.override,
+                    reason=args.reason,
+                )
+            except ValueError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
+            if not success:
+                print("Error: Status update rejected due to invalid worker ownership, generation mismatch, or expired lease.", file=sys.stderr)
+                return 1
             print(f"Updated attempt {args.attempt_id}: {args.status}")
 
         elif args.command == "coverage":

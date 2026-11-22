@@ -475,3 +475,44 @@ def test_cli_grading_invalid_decisions_file(tmp_path, capsys):
         "--decisions", str(tmp_path / "nonexistent-decisions.json"),
     ])
     assert rc_missing == 1
+
+
+def test_cli_set_status_rejected_ownership(tmp_path, capsys):
+    """Verify that CLI set-status returns exit code 1 and prints an error when update_attempt_status rejects ownership."""
+    database_path = tmp_path / "cli-status-rejected.sqlite3"
+    main(["--db", str(database_path), "create-run", "--name", "Status Run"])
+    output = capsys.readouterr().out
+    import re
+    run_id = int(re.search(r"Created benchmark run:\s*(\d+)", output).group(1))
+
+    main([
+        "--db", str(database_path),
+        "add-attempt",
+        "--run-id", str(run_id),
+        "--provider", "mock",
+        "--case-id", "01",
+        "--key", "att-01",
+    ])
+    capsys.readouterr()
+
+    # Claim attempt as worker-A
+    import sqlite3
+    from benchmark.ledger import claim_attempt
+    connection = sqlite3.connect(database_path)
+    connection.row_factory = sqlite3.Row
+    claim_attempt(connection, 1, "worker-A", lease_duration_seconds=300)
+    connection.close()
+
+    # Try setting status with wrong worker-id
+    rc = main([
+        "--db", str(database_path),
+        "set-status",
+        "--attempt-id", "1",
+        "--status", "failed",
+        "--error", "fatal",
+        "--worker-id", "wrong-worker",
+        "--lease-generation", "1",
+    ])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "error" in captured.err.lower() or "rejected" in captured.err.lower()

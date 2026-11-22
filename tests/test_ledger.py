@@ -1,5 +1,6 @@
 ﻿import json
 import sqlite3
+import threading
 import pytest
 
 from benchmark.database import connect_database, initialize_database
@@ -599,3 +600,467 @@ def test_recovery_versus_renewal_race(db):
     recovered = recover_expired_attempts(db, run_id)
     assert recovered == 0
     assert get_attempt(db, attempt_id)["status"] == "running"
+
+
+def test_uniqueness_index_created_on_fresh_db(db):
+    """Verify unique index idx_attempts_run_idempotency is created on fresh database initialization."""
+    indices = [idx["name"] for idx in db.execute("PRAGMA index_list(benchmark_attempts)").fetchall()]
+    assert "idx_attempts_run_idempotency" in indices
+
+    db.execute("INSERT INTO benchmark_runs (name) VALUES ('Run 1')")
+    run_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    db.execute(
+        "INSERT INTO benchmark_attempts (run_id, provider, case_id, idempotency_key) VALUES (?, ?, ?, ?)",
+        (run_id, "prov", "01", "key-1")
+    )
+    db.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute(
+            "INSERT INTO benchmark_attempts (run_id, provider, case_id, idempotency_key) VALUES (?, ?, ?, ?)",
+            (run_id, "prov", "01", "key-1")
+        )
+        db.commit()
+
+
+def test_legacy_schema_migration_creates_unique_index(tmp_path):
+    """Verify legacy schema without unique constraint successfully migrates and creates unique index."""
+    db_path = tmp_path / "legacy_unique.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT,
+            status TEXT DEFAULT 'queued'
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Legacy Run');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status)
+        VALUES (1, 1, 'mock', '01', 'key-1', 'queued');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    initialize_database(conn)
+    initialize_database(conn) # Idempotent
+
+    indices = [idx["name"] for idx in conn.execute("PRAGMA index_list(benchmark_attempts)").fetchall()]
+    assert "idx_attempts_run_idempotency" in indices
+
+    row = conn.execute("SELECT * FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["idempotency_key"] == "key-1"
+    conn.close()
+
+
+def test_duplicate_records_raise_migration_error(tmp_path):
+    """Verify pre-existing duplicate records cause a safe migration error without modifying records."""
+    db_path = tmp_path / "duplicate_legacy.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT,
+            status TEXT DEFAULT 'queued'
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Run 1');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status)
+        VALUES (1, 1, 'mock', '01', 'dup-key', 'queued');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status)
+        VALUES (2, 1, 'mock', '01', 'dup-key', 'queued');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    with pytest.raises(ValueError, match="pre-existing duplicate records found"):
+        initialize_database(conn)
+
+    rows = conn.execute("SELECT * FROM benchmark_attempts WHERE idempotency_key = 'dup-key'").fetchall()
+    assert len(rows) == 2
+
+
+def test_benchmark_runs_legacy_migration(tmp_path):
+    """Verify legacy benchmark_runs table missing columns are added, defaults and existing run records are preserved, and repeated initialization is idempotent."""
+    db_path = tmp_path / "legacy_runs.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO benchmark_runs (id, name) VALUES (10, 'Old Legacy Run');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    initialize_database(conn)
+    initialize_database(conn)  # Repeated initialization idempotency test
+
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(benchmark_runs)").fetchall()}
+    assert "protocol_version" in cols
+    assert "status" in cols
+    assert "config_json" in cols
+    assert "created_at" in cols
+    assert "notes" in cols
+
+    row = conn.execute("SELECT * FROM benchmark_runs WHERE id = 10").fetchone()
+    assert row["name"] == "Old Legacy Run"
+    assert row["status"] == "planned"
+    assert row["protocol_version"] == "1"
+    assert row["config_json"] == "{}"
+    assert row["created_at"] == ""
+    assert row["notes"] is None
+
+    new_run_id = create_run(conn, "New Run Post-Migration")
+    assert new_run_id > 10
+    conn.close()
+
+
+def test_legacy_migration_duplicate_idempotency_failure(tmp_path):
+    """Test that duplicate legacy idempotency records raise ValueError during migration without deleting or modifying records."""
+    db_path = tmp_path / "legacy_dup.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Run 1');
+
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT
+        );
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key) VALUES (1, 1, 'prov', '01', 'key-dup');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key) VALUES (2, 1, 'prov', '01', 'key-dup');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    with pytest.raises(ValueError, match="pre-existing duplicate records found"):
+        initialize_database(conn)
+
+    check_conn = sqlite3.connect(db_path)
+    count = check_conn.execute("SELECT COUNT(*) FROM benchmark_attempts WHERE idempotency_key = 'key-dup'").fetchone()[0]
+    check_conn.close()
+    assert count == 2
+    conn.close()
+
+
+def test_idempotency_semantic_parameters_collision(db):
+    """Verify that differing execution parameters (attempt_kind, parent_attempt_id, trigger_type, settings) raise ValueError."""
+    run_id = create_test_run(db)
+    parent_id = create_attempt(db, run_id, "test-provider", "01", "parent-key")
+
+    # Initial attempt
+    id1 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="semantic-key",
+        attempt_kind="initial",
+        trigger_type="manual",
+        settings={"timeout": 10},
+    )
+
+    # Identical request returns existing ID
+    id2 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="semantic-key",
+        attempt_kind="initial",
+        trigger_type="manual",
+        settings={"timeout": 10},
+    )
+    assert id1 == id2
+
+    # Different attempt_kind / parent_attempt_id raises ValueError
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="test-provider",
+            case_id="01",
+            idempotency_key="semantic-key",
+            attempt_kind="retry",
+            parent_attempt_id=parent_id,
+            trigger_type="manual",
+            settings={"timeout": 10},
+        )
+
+    # Different trigger_type raises ValueError
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="test-provider",
+            case_id="01",
+            idempotency_key="semantic-key",
+            attempt_kind="initial",
+            trigger_type="webhook",
+            settings={"timeout": 10},
+        )
+
+    # Different settings raises ValueError
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="test-provider",
+            case_id="01",
+            idempotency_key="semantic-key",
+            attempt_kind="initial",
+            trigger_type="manual",
+            settings={"timeout": 30},
+        )
+
+
+def test_idempotency_semantic_model_plan_and_json_ordering(db):
+    """Verify model drift, plan drift, equivalent JSON ordering, and actual settings drift."""
+    run_id = create_test_run(db)
+
+    id1 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="prov",
+        case_id="01",
+        idempotency_key="sem-001",
+        model="model-v1",
+        plan="plan-v1",
+        settings={"b": 2, "a": 1},
+    )
+
+    # Equivalent JSON ordering with different key order returns same ID
+    id2 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="prov",
+        case_id="01",
+        idempotency_key="sem-001",
+        model="model-v1",
+        plan="plan-v1",
+        settings={"a": 1, "b": 2},
+    )
+    assert id1 == id2
+
+    # Model drift raises ValueError
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="prov",
+            case_id="01",
+            idempotency_key="sem-001",
+            model="model-v2",
+            plan="plan-v1",
+            settings={"a": 1, "b": 2},
+        )
+
+    # Plan drift raises ValueError
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="prov",
+            case_id="01",
+            idempotency_key="sem-001",
+            model="model-v1",
+            plan="plan-v2",
+            settings={"a": 1, "b": 2},
+        )
+
+    # Settings drift raises ValueError
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="prov",
+            case_id="01",
+            idempotency_key="sem-001",
+            model="model-v1",
+            plan="plan-v1",
+            settings={"a": 1, "b": 99},
+        )
+
+
+def test_status_authorization_and_admin_override(db):
+    """Verify worker ownership enforcement on terminal transitions and administrative overrides."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    # Unassigned attempt (worker_id is None) succeeds without credentials (administrative import workflow)
+    update_attempt_status(db, attempt_id, "running")
+    update_attempt_status(db, attempt_id, "completed", raw_review="Manual import")
+    assert get_attempt(db, attempt_id)["status"] == "completed"
+
+    # Worker-owned attempt terminal updates
+    attempt_id_2 = create_test_attempt(db, run_id, key="review-worker")
+    claim_res = claim_attempt(db, attempt_id_2, "worker-1", lease_duration_seconds=300)
+    assert claim_res is not None
+    _, gen = claim_res
+
+    # Without credentials -> ValueError
+    with pytest.raises(ValueError, match="Unauthorized status update"):
+        update_attempt_status(db, attempt_id_2, "failed", error_message="Fatal")
+
+    # With wrong credentials -> False
+    res_wrong = update_attempt_status(
+        db, attempt_id_2, "failed", error_message="Fatal", worker_id="wrong", lease_generation=gen
+    )
+    assert res_wrong is False
+
+    # With correct credentials -> True
+    res_success = update_attempt_status(
+        db, attempt_id_2, "failed", error_message="Fatal", worker_id="worker-1", lease_generation=gen
+    )
+    assert res_success is True
+
+    # Administrative override
+    attempt_id_3 = create_test_attempt(db, run_id, key="review-override")
+    claim_attempt(db, attempt_id_3, "worker-3", lease_duration_seconds=300)
+
+    # Override without reason -> ValueError
+    with pytest.raises(ValueError, match="Administrative override requires a nonempty reason"):
+        update_attempt_status(db, attempt_id_3, "failed", error_message="Failed", override=True, reason="")
+
+    # Override with valid reason -> True with auditable audit prefix
+    res_override = update_attempt_status(
+        db, attempt_id_3, "failed", error_message="Manual reset by admin", override=True, reason="Emergency fix"
+    )
+    assert res_override is True
+    att3 = get_attempt(db, attempt_id_3)
+    assert att3["status"] == "failed"
+    assert "[ADMIN OVERRIDE: Emergency fix]" in att3["error_message"]
+
+
+def test_expired_lease_terminal_update_rejected(db):
+    """Verify that an expired worker lease cannot perform terminal status updates."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id, key="expired-lease-key")
+    claim_res = claim_attempt(db, attempt_id, "worker-exp", lease_duration_seconds=1)
+    assert claim_res is not None
+    _, gen = claim_res
+
+    db.execute(
+        "UPDATE benchmark_attempts SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-10 seconds') WHERE id = ?",
+        (attempt_id,)
+    )
+    db.commit()
+
+    res = update_attempt_status(
+        db, attempt_id, "completed", raw_review="Late review",
+        worker_id="worker-exp", lease_generation=gen
+    )
+    assert res is False
+
+
+def test_true_sqlite_concurrency_claims(tmp_path):
+    """Test true thread-level SQLite concurrency for attempt claims using threading.Barrier and transparent failure handling."""
+    db_path = tmp_path / "concurrency_claims.sqlite3"
+    conn = connect_database(db_path)
+    initialize_database(conn)
+    run_id = create_run(conn, "Concurrency Run")
+    attempt_id = create_attempt(conn, run_id, "provider", "01", "conc-key-1")
+    conn.close()
+
+    num_threads = 5
+    barrier = threading.Barrier(num_threads)
+    successes = []
+    exceptions = []
+    lock = threading.Lock()
+
+    def worker(worker_name):
+        try:
+            barrier.wait(timeout=5)
+            worker_conn = connect_database(db_path)
+            res = claim_attempt(worker_conn, attempt_id, worker_name)
+            worker_conn.close()
+            with lock:
+                if res is not None:
+                    successes.append(res)
+        except Exception as e:
+            with lock:
+                exceptions.append(e)
+
+    threads = [threading.Thread(target=worker, args=(f"worker-{i}",)) for i in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+
+    assert not exceptions
+    assert len(successes) == 1
+    assert successes[0][0] == attempt_id
+    assert successes[0][1] == 1
+
+    check_conn = connect_database(db_path)
+    attempt = get_attempt(check_conn, attempt_id)
+    check_conn.close()
+    assert attempt["status"] == "running"
+    assert attempt["lease_generation"] == 1
+
+
+def test_true_sqlite_concurrency_inserts(tmp_path):
+    """Test true thread-level SQLite concurrency for attempt creation using threading.Barrier and transparent failure handling."""
+    db_path = tmp_path / "concurrency_inserts.sqlite3"
+    conn = connect_database(db_path)
+    initialize_database(conn)
+    run_id = create_run(conn, "Concurrency Insert Run")
+    conn.close()
+
+    num_threads = 5
+    barrier = threading.Barrier(num_threads)
+    returned_ids = []
+    exceptions = []
+    lock = threading.Lock()
+
+    def worker(i):
+        try:
+            barrier.wait(timeout=5)
+            worker_conn = connect_database(db_path)
+            aid = create_attempt(worker_conn, run_id, "provider", "01", "shared-conc-key")
+            worker_conn.close()
+            with lock:
+                returned_ids.append(aid)
+        except Exception as e:
+            with lock:
+                exceptions.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+
+    assert not exceptions
+    assert len(returned_ids) == num_threads
+    assert len(set(returned_ids)) == 1
+
+    check_conn = connect_database(db_path)
+    count = check_conn.execute(
+        "SELECT COUNT(*) FROM benchmark_attempts WHERE idempotency_key = 'shared-conc-key'"
+    ).fetchone()[0]
+    check_conn.close()
+    assert count == 1
+
+    conn.close()
+
+
+def test_same_idempotency_key_allowed_in_different_runs(db):
+    """Verify the same idempotency key is allowed when used in different runs."""
+    db.execute("INSERT INTO benchmark_runs (name) VALUES ('Run A')")
+    run_a = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    db.execute("INSERT INTO benchmark_runs (name) VALUES ('Run B')")
+    run_b = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    create_attempt(db, run_id=run_a, provider="prov", case_id="01", idempotency_key="shared-key")
+    id_b = create_attempt(db, run_id=run_b, provider="prov", case_id="01", idempotency_key="shared-key")
+    assert id_b is not None
