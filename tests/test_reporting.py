@@ -272,5 +272,17 @@ def test_sanitize_csv_value_formula_injection():
     assert _sanitize_csv_value(None) == ""
 
 
+def test_validate_external_review_url():
+    from benchmark.reporting import _validate_external_review_url
+    assert _validate_external_review_url("https://example.com/review") == "https://example.com/review"
+    assert _validate_external_review_url("http://example.com/review") == "http://example.com/review"
+    assert _validate_external_review_url("javascript:alert(1)") is None
+    assert _validate_external_review_url("data:text/html,<script>alert(1)</script>") is None
+    assert _validate_external_review_url("vbscript:msgbox(1)") is None
+    assert _validate_external_review_url("file:///etc/passwd") is None
+    assert _validate_external_review_url("not-a-url") is None
+    assert _validate_external_review_url(None) is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -5,6 +5,7 @@ import uuid
 import threading
 import time
 import sqlite3
+import dataclasses
 
 from benchmark.ledger import create_attempt, update_attempt_status, claim_attempt, renew_lease
 from benchmark.reviewer import QuotaExceededError, json_default
@@ -116,6 +117,8 @@ def run_review(
         trigger_type=trigger_type,
         model=reviewer.config.model if hasattr(reviewer, 'config') else None,
     )
+
+    request = dataclasses.replace(request, attempt_id=attempt_id)
 
     attempt = connection.execute(
         "SELECT status FROM benchmark_attempts WHERE id = ?",

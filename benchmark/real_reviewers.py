@@ -177,7 +177,7 @@ class ManualImportReviewer(BaseRealReviewer):
         external_review_url: str | None = None,
         metadata: dict | None = None,
     ) -> ReviewResult:
-        """Cache a manually imported review for an exact revision pair."""
+        """Cache a manually imported review for an exact revision pair and model."""
 
         result = ReviewResult(
             raw_review=raw_review,
@@ -193,24 +193,55 @@ class ManualImportReviewer(BaseRealReviewer):
                 "case_id": case_id,
                 "base_commit": base_commit,
                 "head_commit": head_commit,
+                "model": model,
             },
         )
 
-        key = (case_id, base_commit, head_commit)
+        key = (case_id, base_commit, head_commit, model)
         self._review_storage[key] = result
+        fallback_key = (case_id, base_commit, head_commit, None)
+        if fallback_key not in self._review_storage:
+            self._review_storage[fallback_key] = result
         return result
 
     def review(self, request: ReviewRequest) -> ReviewResult:
-        """Return a review only when its case and revisions match."""
+        """Return a review only when its case, revisions, and model match."""
+
+        requested_model = self.config.model
 
         key = (
             request.case_id,
             request.base_commit,
             request.head_commit,
+            requested_model,
         )
 
         if key in self._review_storage:
             return self._review_storage[key]
+
+        fallback_key = (
+            request.case_id,
+            request.base_commit,
+            request.head_commit,
+            None,
+        )
+        if fallback_key in self._review_storage:
+            cached = self._review_storage[fallback_key]
+            if cached.model and requested_model and cached.model != requested_model:
+                raise ValueError(
+                    f"Model mismatch during replay: requested model '{requested_model}' "
+                    f"does not match review recorded for model '{cached.model}'."
+                )
+            return cached
+
+        for (c_id, b_com, h_com, m), res in self._review_storage.items():
+            if c_id == request.case_id and b_com == request.base_commit and h_com == request.head_commit:
+                if requested_model and res.model and res.model != requested_model:
+                    raise ValueError(
+                        f"Model mismatch during replay: requested model '{requested_model}' "
+                        f"does not match review recorded for model '{res.model}'."
+                    )
+                return res
 
         raise NotImplementedError(
             f"No imported review matches case '{request.case_id}' "
@@ -470,10 +501,16 @@ class GreptileReviewer(BaseRealReviewer):
             f"{request.context_condition}."
         )
 
+        base_c = (request.base_commit or "unknown")[:7]
+        head_c = (request.head_commit or "unknown")[:7]
+        attempt_part = f"-att-{request.attempt_id}" if request.attempt_id is not None else ""
+        query_id = f"query-{request.case_id}-{request.context_condition}-{base_c}-{head_c}{attempt_part}"
+        session_id = f"benchmark-{request.case_id}-{request.context_condition}-{base_c}-{head_c}{attempt_part}"
+
         payload = {
             "messages": [
                 {
-                    "id": f"query-{request.case_id}",
+                    "id": query_id,
                     "role": "user",
                     "content": query_text,
                 }
@@ -485,7 +522,7 @@ class GreptileReviewer(BaseRealReviewer):
                     "branch": branch_name,
                 }
             ],
-            "sessionId": f"benchmark-{request.case_id}",
+            "sessionId": session_id,
             "stream": False,
         }
 

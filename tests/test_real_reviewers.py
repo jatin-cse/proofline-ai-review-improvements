@@ -161,7 +161,9 @@ def test_greptile_request_construction(monkeypatch, review_request):
     assert headers["Authorization"] == "Bearer test-key-abc"
     assert headers["X-GitHub-Token"] == "mock-gh-token"
     assert headers["Content-Type"] == "application/json"
-    assert payload["sessionId"] == f"benchmark-{review_request.case_id}"
+    base_c = review_request.base_commit[:7]
+    head_c = review_request.head_commit[:7]
+    assert payload["sessionId"] == f"benchmark-{review_request.case_id}-{review_request.context_condition}-{base_c}-{head_c}"
     assert payload["stream"] is False
     assert len(payload["repositories"]) == 1
     assert payload["repositories"][0]["repository"] == "test-org/test-repo"
@@ -565,6 +567,70 @@ def test_greptile_exception_context_and_credentials_isolation(monkeypatch, revie
         assert secret_key not in json_err_str
         assert exc_info_json.value.__context__ is None
         assert exc_info_json.value.__cause__ is None
+
+
+def test_greptile_payload_uniqueness_and_stability(monkeypatch):
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    # 1. Two distinct attempts with identical case/context/commits but different attempt_id must not collide
+    req_att1 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1)
+    req_att2 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=2)
+
+    _, _, p_att1 = reviewer._build_request_payload(req_att1)
+    _, _, p_att2 = reviewer._build_request_payload(req_att2)
+
+    assert p_att1["sessionId"] != p_att2["sessionId"]
+    assert p_att1["messages"][0]["id"] != p_att2["messages"][0]["id"]
+
+    # 2. Retries of the same attempt (same attempt_id) must produce stable (identical) IDs
+    req_retry1 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1)
+    req_retry2 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1)
+
+    _, _, p_r1 = reviewer._build_request_payload(req_retry1)
+    _, _, p_r2 = reviewer._build_request_payload(req_retry2)
+
+    assert p_r1["sessionId"] == p_r2["sessionId"]
+    assert p_r1["messages"][0]["id"] == p_r2["messages"][0]["id"]
+
+    # 3. Different commits/context must also have unique IDs
+    req3 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc3333", head_commit="def4444", context_condition="full", attempt_id=1)
+    _, _, p3 = reviewer._build_request_payload(req3)
+
+    assert p_att1["sessionId"] != p3["sessionId"]
+    assert p_att1["messages"][0]["id"] != p3["messages"][0]["id"]
+
+
+def test_manual_import_model_replay_verification():
+    reviewer = ManualImportReviewer("greptile")
+    reviewer.import_review(
+        raw_review="Review for model A",
+        case_id="01",
+        base_commit="abc",
+        head_commit="def",
+        model="claude-opus-5-5",
+    )
+    reviewer.import_review(
+        raw_review="Review for model B",
+        case_id="01",
+        base_commit="abc",
+        head_commit="def",
+        model="claude-sonnet-5-5",
+    )
+
+    reviewer.config.model = "claude-opus-5-5"
+    res1 = reviewer.review(ReviewRequest(case_id="01", repository_path=".", base_commit="abc", head_commit="def"))
+    assert res1.raw_review == "Review for model A"
+
+    reviewer.config.model = "claude-sonnet-5-5"
+    res2 = reviewer.review(ReviewRequest(case_id="01", repository_path=".", base_commit="abc", head_commit="def"))
+    assert res2.raw_review == "Review for model B"
+
+    reviewer.config.model = "gpt-4"
+    with pytest.raises(ValueError, match="Model mismatch during replay"):
+        reviewer.review(ReviewRequest(case_id="01", repository_path=".", base_commit="abc", head_commit="def"))
 
 
 def test_real_reviewers_cli_mock(monkeypatch, capsys):

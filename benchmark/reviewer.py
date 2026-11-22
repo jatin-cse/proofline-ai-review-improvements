@@ -35,6 +35,7 @@ class ReviewRequest:
     base_commit: str
     head_commit: str
     context_condition: str = "code_only"
+    attempt_id: int | None = None
 
 
 @dataclass

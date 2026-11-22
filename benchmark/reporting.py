@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from benchmark.database import connect_database, initialize_database
 from benchmark.ledger import get_run, get_run_attempts, get_coverage_matrix
@@ -49,13 +50,34 @@ class ExperimentReport:
     attempts: list[dict] = field(default_factory=list)
 
 
+def _validate_external_review_url(url: str | None) -> str | None:
+    """Validate external review URL to ensure safe schemes (https/http) and no js/data injection."""
+    if not url or not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        return None
+    if scheme in ("javascript", "data", "vbscript", "file"):
+        return None
+    if not parsed.netloc:
+        return None
+    return raw
+
+
 def _sanitize_csv_value(value: Any) -> str:
-    """Sanitize values to prevent CSV formula injection (e.g. =, +, -, @, \t, \r, leading whitespace)."""
+    """Sanitize a value against CSV formula injection."""
     if value is None:
         return ""
     str_val = str(value)
     stripped = str_val.lstrip()
-    if stripped and stripped[0] in ('=', '+', '-', '@', '\t', '\r'):
+    if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + str_val
     return str_val
 
@@ -419,7 +441,7 @@ class ReportGenerator:
         ])
 
         for a in report.attempts:
-            url = a.get("external_review_url") or ""
+            url = _validate_external_review_url(a.get("external_review_url"))
             link = f"[Review]({url})" if url else "N/A"
             lines.append(
                 f"| {a['id']} | {a['provider']} | {a['case_id']} | "
