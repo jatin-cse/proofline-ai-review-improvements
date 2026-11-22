@@ -3,6 +3,8 @@
 import json
 import sqlite3
 
+from benchmark.reviewer import json_default
+
 
 ALLOWED_TRANSITIONS = {
     "queued": {"running", "failed", "quota_limited", "unattempted"},
@@ -17,7 +19,7 @@ def create_run(connection, name, config=None, notes=None):
     if not name or not name.strip():
         raise ValueError("Run name cannot be empty.")
 
-    config_json = json.dumps(config or {}, sort_keys=True)
+    config_json = json.dumps(config or {}, sort_keys=True, default=json_default)
 
     cursor = connection.execute(
         """
@@ -88,7 +90,7 @@ def create_attempt(
     if not idempotency_key or not idempotency_key.strip():
         raise ValueError("Idempotency key cannot be empty.")
 
-    settings_json = json.dumps(settings or {}, sort_keys=True)
+    settings_json = json.dumps(settings or {}, sort_keys=True, default=json_default)
 
     try:
         with connection:
@@ -173,6 +175,68 @@ def get_attempt(connection, attempt_id):
     ).fetchone()
 
 
+def claim_attempt(connection, attempt_id, worker_id, lease_duration_seconds=300):
+    """Atomically claim a queued attempt for a worker and return (attempt_id, lease_generation) or None."""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        attempt = connection.execute(
+            "SELECT status FROM benchmark_attempts WHERE id = ?",
+            (attempt_id,),
+        ).fetchone()
+        if attempt is None or attempt["status"] != "queued":
+            connection.commit()
+            return None
+
+        cursor = connection.execute(
+            """
+            UPDATE benchmark_attempts
+            SET status = 'running',
+                worker_id = ?,
+                lease_generation = lease_generation + 1,
+                lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' seconds'),
+                started_at = COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            WHERE id = ?
+              AND status = 'queued'
+            """,
+            (worker_id, lease_duration_seconds, attempt_id),
+        )
+        if cursor.rowcount == 1:
+            updated = connection.execute(
+                "SELECT lease_generation FROM benchmark_attempts WHERE id = ?",
+                (attempt_id,),
+            ).fetchone()
+            connection.commit()
+            return (attempt_id, updated["lease_generation"])
+        connection.commit()
+        return None
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def renew_lease(connection, attempt_id, worker_id, lease_generation, lease_duration_seconds=300):
+    """Renew the lease for an attempt if ownership matches."""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE benchmark_attempts
+            SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' seconds')
+            WHERE id = ?
+              AND worker_id = ?
+              AND lease_generation = ?
+              AND status = 'running'
+            """,
+            (lease_duration_seconds, attempt_id, worker_id, lease_generation),
+        )
+        success = (cursor.rowcount == 1)
+        connection.commit()
+        return success
+    except Exception:
+        connection.rollback()
+        raise
+
+
 def update_attempt_status(
     connection,
     attempt_id,
@@ -180,8 +244,10 @@ def update_attempt_status(
     raw_review=None,
     error_message=None,
     external_review_url=None,
+    worker_id=None,
+    lease_generation=None,
 ):
-    """Change an attempt's status without overwriting an existing review."""
+    """Change an attempt's status with optional ownership validation."""
 
     if new_status not in {
         "queued", "running", "completed", "failed",
@@ -192,12 +258,19 @@ def update_attempt_status(
     connection.execute("BEGIN IMMEDIATE")
     try:
         attempt = connection.execute(
-            "SELECT status FROM benchmark_attempts WHERE id = ?",
+            "SELECT status, worker_id, lease_generation FROM benchmark_attempts WHERE id = ?",
             (attempt_id,),
         ).fetchone()
 
         if attempt is None:
             raise ValueError("Attempt does not exist.")
+
+        # Verify ownership if worker_id and lease_generation are provided during terminal/active updates
+        if worker_id is not None and lease_generation is not None:
+            if new_status in {"completed", "failed", "quota_limited", "interrupted"}:
+                if attempt["worker_id"] != worker_id or attempt["lease_generation"] != lease_generation:
+                    connection.rollback()
+                    return False
 
         old_status = attempt["status"]
 
@@ -250,25 +323,42 @@ def update_attempt_status(
             )
 
         connection.commit()
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def recover_expired_attempts(connection, run_id):
+    """Mark running attempts with expired or null leases as interrupted."""
+
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE benchmark_attempts
+            SET status = 'interrupted',
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE run_id = ?
+              AND status = 'running'
+              AND (
+                  lease_expires_at IS NULL
+                  OR lease_expires_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              )
+            """,
+            (run_id,),
+        )
+        count = cursor.rowcount
+        connection.commit()
+        return count
     except Exception:
         connection.rollback()
         raise
 
 
 def mark_interrupted_attempts(connection, run_id):
-    """Mark attempts left running after an interruption."""
-
-    with connection:
-        cursor = connection.execute(
-            """
-            UPDATE benchmark_attempts
-            SET status = 'interrupted',
-                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-            WHERE run_id = ? AND status = 'running'
-            """,
-            (run_id,),
-        )
-        return cursor.rowcount
+    """Mark attempts left running after an interruption (legacy / explicit recovery)."""
+    return recover_expired_attempts(connection, run_id)
 
 
 def get_run_attempts(connection, run_id):

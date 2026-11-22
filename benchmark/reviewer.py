@@ -1,13 +1,29 @@
 
 """Common interface for AI code reviewers."""
 
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 
 class QuotaExceededError(RuntimeError):
     """Raised when an AI reviewer hits rate limits or quota exhaustion."""
     pass
+
+
+def json_default(obj: Any) -> Any:
+    """Convert non-serializable objects (like datetime, date, UUID, Path) to JSON-compatible types."""
+    if hasattr(obj, "isoformat"):
+        return obj.isoformat()
+    if isinstance(obj, uuid.UUID):
+        return str(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    try:
+        return str(obj)
+    except Exception:
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 @dataclass(frozen=True)

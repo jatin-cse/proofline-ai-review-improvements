@@ -1,9 +1,85 @@
 """Execute reviewers and record their results in the benchmark ledger."""
 
 import json
+import uuid
+import threading
+import time
+import sqlite3
 
-from benchmark.ledger import create_attempt, update_attempt_status
-from benchmark.reviewer import QuotaExceededError
+from benchmark.ledger import create_attempt, update_attempt_status, claim_attempt, renew_lease
+from benchmark.reviewer import QuotaExceededError, json_default
+
+
+class LeaseHeartbeatManager:
+    """Manages periodic lease renewals in a background thread."""
+
+    def __init__(
+        self,
+        db_path,
+        attempt_id,
+        worker_id,
+        lease_generation,
+        lease_duration_seconds=300,
+        interval_seconds=10,
+    ):
+        self.db_path = db_path
+        self.attempt_id = attempt_id
+        self.worker_id = worker_id
+        self.lease_generation = lease_generation
+        self.lease_duration_seconds = lease_duration_seconds
+        self.interval_seconds = interval_seconds
+        self.ownership_lost = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        self._thread.join(timeout=5.0)
+
+    def _run(self):
+        while not self._stop_event.is_set():
+            elapsed = 0
+            while elapsed < self.interval_seconds and not self._stop_event.is_set():
+                time.sleep(0.5)
+                elapsed += 0.5
+
+            if self._stop_event.is_set():
+                break
+
+            success = False
+            retries = 3
+            for attempt in range(retries):
+                if self._stop_event.is_set():
+                    break
+                try:
+                    conn_uri = self.db_path if self.db_path else "file:memdb?mode=memory&cache=shared"
+                    is_uri = conn_uri.startswith("file:") or conn_uri == ":memory:"
+                    with sqlite3.connect(conn_uri, uri=is_uri, timeout=5.0) as hb_conn:
+                        hb_conn.execute("PRAGMA busy_timeout = 5000")
+                        success = renew_lease(
+                            hb_conn,
+                            self.attempt_id,
+                            self.worker_id,
+                            self.lease_generation,
+                            self.lease_duration_seconds,
+                        )
+                    if success:
+                        break
+                except sqlite3.OperationalError as e:
+                    if "database is locked" in str(e) and attempt < retries - 1:
+                        time.sleep(0.5)
+                        continue
+                    else:
+                        break
+                except Exception:
+                    break
+
+            if not success:
+                self.ownership_lost.set()
+                break
 
 
 def run_review(
@@ -15,8 +91,11 @@ def run_review(
     base_commit=None,
     head_commit=None,
     trigger_type="manual",
+    db_path=None,
+    lease_duration_seconds=300,
+    heartbeat_interval_seconds=10,
 ):
-    """Run one reviewer and save its result or failure."""
+    """Run one reviewer and save its result or failure with lease management."""
 
     # Use the commits from the review request when no overrides are supplied.
     if base_commit is None:
@@ -42,55 +121,126 @@ def run_review(
         (attempt_id,),
     ).fetchone()
 
-    # Do not execute an attempt that was already recorded.
+    # Do not execute an attempt that was already recorded or is not queued.
     if attempt["status"] != "queued":
         return attempt_id
 
-    update_attempt_status(connection, attempt_id, "running")
+    worker_id = f"worker-{uuid.uuid4()}"
+    claim_res = claim_attempt(
+        connection,
+        attempt_id,
+        worker_id,
+        lease_duration_seconds=lease_duration_seconds,
+    )
 
+    if claim_res is None:
+        return attempt_id
+
+    _, lease_generation = claim_res
+
+    # Determine database path for heartbeat thread
+    resolved_db_path = db_path
+    if not resolved_db_path:
+        try:
+            db_list = connection.execute("PRAGMA database_list").fetchall()
+            for db in db_list:
+                if db["name"] == "main" and db["file"]:
+                    resolved_db_path = db["file"]
+                    break
+        except Exception:
+            pass
+
+    heartbeat_mgr = LeaseHeartbeatManager(
+        db_path=resolved_db_path,
+        attempt_id=attempt_id,
+        worker_id=worker_id,
+        lease_generation=lease_generation,
+        lease_duration_seconds=lease_duration_seconds,
+        interval_seconds=heartbeat_interval_seconds,
+    )
+    heartbeat_mgr.start()
+
+    primary_exc = None
     try:
         result = reviewer.review(request)
+
+        if heartbeat_mgr.ownership_lost.is_set():
+            raise RuntimeError("Lease ownership lost during review execution.")
 
         # Serialize metadata before marking the attempt completed.
         metadata_json = json.dumps(
             result.metadata,
             sort_keys=True,
+            default=json_default,
         )
 
-        connection.execute(
-            """
-            UPDATE benchmark_attempts
-            SET model = COALESCE(?, model),
-                plan = COALESCE(?, plan),
-                result_metadata_json = ?
-            WHERE id = ?
-            """,
-            (
-                result.model,
-                result.plan,
-                metadata_json,
-                attempt_id,
-            ),
-        )
-        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            # Verify ownership before writing results
+            row = connection.execute(
+                "SELECT worker_id, lease_generation FROM benchmark_attempts WHERE id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if row["worker_id"] != worker_id or row["lease_generation"] != lease_generation:
+                connection.rollback()
+                raise RuntimeError("Ownership lost prior to result persistence.")
 
-        update_attempt_status(
+            connection.execute(
+                """
+                UPDATE benchmark_attempts
+                SET model = COALESCE(?, model),
+                    plan = COALESCE(?, plan),
+                    result_metadata_json = ?
+                WHERE id = ?
+                """,
+                (
+                    result.model,
+                    result.plan,
+                    metadata_json,
+                    attempt_id,
+                ),
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+        updated = update_attempt_status(
             connection,
             attempt_id,
             "completed",
             raw_review=result.raw_review,
             external_review_url=result.external_review_url,
+            worker_id=worker_id,
+            lease_generation=lease_generation,
         )
+        if not updated:
+            raise RuntimeError("Failed to update status: ownership lost.")
 
     except Exception as error:
+        primary_exc = error
         status = "failed"
         if isinstance(error, QuotaExceededError) or "429" in str(error) or "quota" in str(error).lower() or "rate limit" in str(error).lower():
             status = "quota_limited"
-        update_attempt_status(
-            connection,
-            attempt_id,
-            status,
-            error_message=str(error),
-        )
+
+        try:
+            update_attempt_status(
+                connection,
+                attempt_id,
+                status,
+                error_message=str(error),
+                worker_id=worker_id,
+                lease_generation=lease_generation,
+            )
+        except Exception as update_err:
+            if primary_exc and hasattr(primary_exc, "add_note"):
+                primary_exc.add_note(f"Status update failed: {update_err}")
+
+    finally:
+        try:
+            heartbeat_mgr.stop()
+        except Exception as stop_err:
+            if primary_exc and hasattr(primary_exc, "add_note"):
+                primary_exc.add_note(f"Heartbeat stop failed: {stop_err}")
 
     return attempt_id

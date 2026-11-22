@@ -62,6 +62,12 @@ class ReviewerConfig:
     def __post_init__(self):
         if self.extra_headers is None:
             self.extra_headers = {}
+        reserved = {"authorization", "x-github-token"}
+        for k in self.extra_headers.keys():
+            if k.lower() in reserved:
+                raise ValueError(
+                    f"Reserved authentication header not allowed in extra_headers: {k}"
+                )
 
     def get_api_key(self) -> str | None:
         """Get API key from environment."""
@@ -207,8 +213,8 @@ class GreptileReviewer(BaseRealReviewer):
             )
 
         github_token = (
-            os.environ.get("GITHUB_TOKEN")
-            or os.environ.get("GREPTILE_GITHUB_TOKEN")
+            os.environ.get("GREPTILE_GITHUB_TOKEN")
+            or os.environ.get("GITHUB_TOKEN")
         )
 
         if (
@@ -279,8 +285,8 @@ class GreptileReviewer(BaseRealReviewer):
             )
 
         github_token = (
-            os.environ.get("GITHUB_TOKEN")
-            or os.environ.get("GREPTILE_GITHUB_TOKEN")
+            os.environ.get("GREPTILE_GITHUB_TOKEN")
+            or os.environ.get("GITHUB_TOKEN")
         )
 
         if not github_token or not github_token.strip():
@@ -414,7 +420,11 @@ class GreptileReviewer(BaseRealReviewer):
 
         max_attempts = 3
         backoff_factor = 1.0
-        last_exception = None
+
+        failed_error_msg = None
+        failed_attempt = 0
+        malformed_json_msg = None
+        quota_exceeded = False
 
         for attempt in range(1, max_attempts + 1):
             start_time = time.time()
@@ -432,9 +442,8 @@ class GreptileReviewer(BaseRealReviewer):
                 latency_seconds = time.time() - start_time
 
                 if response.status_code == 429:
-                    raise QuotaExceededError(
-                        "Greptile API quota/rate limit exceeded (HTTP 429)."
-                    )
+                    quota_exceeded = True
+                    break
 
                 if response.status_code in {500, 502, 503, 504}:
                     if attempt < max_attempts:
@@ -450,19 +459,15 @@ class GreptileReviewer(BaseRealReviewer):
                 try:
                     data = response.json()
                 except ValueError as json_err:
-                    raise RuntimeError(
-                        "Greptile API returned malformed JSON response: "
-                        f"{json_err}"
-                    ) from json_err
+                    malformed_json_msg = self._sanitize_error(str(json_err), headers)
+                    del json_err
+                    break
 
                 return self._parse_response(
                     data,
                     request,
                     latency_seconds,
                 )
-
-            except QuotaExceededError:
-                raise
 
             except (
                 requests.exceptions.Timeout,
@@ -480,9 +485,8 @@ class GreptileReviewer(BaseRealReviewer):
                 )
 
                 if status_code == 429:
-                    raise QuotaExceededError(
-                        "Greptile API quota/rate limit exceeded (HTTP 429)."
-                    ) from error
+                    quota_exceeded = True
+                    break
 
                 is_transient = (
                     status_code in {500, 502, 503, 504}
@@ -495,7 +499,11 @@ class GreptileReviewer(BaseRealReviewer):
                     )
                 )
 
-                last_exception = error
+                error_msg = str(error)
+                failed_attempt = attempt
+                failed_error_msg = self._sanitize_error(error_msg, headers)
+
+                del error
 
                 if is_transient and attempt < max_attempts:
                     time.sleep(
@@ -503,26 +511,30 @@ class GreptileReviewer(BaseRealReviewer):
                     )
                     continue
 
-                sanitized_msg = self._sanitize_error(
-                    str(error),
-                    headers,
-                )
+                break
 
-                raise RuntimeError(
-                    f"Greptile API error after {attempt} attempt(s): "
-                    f"{sanitized_msg}"
-                ) from None
-
-        if last_exception:
-            sanitized_msg = self._sanitize_error(
-                str(last_exception),
-                headers,
+        if quota_exceeded:
+            raise QuotaExceededError(
+                "Greptile API quota/rate limit exceeded (HTTP 429)."
             )
 
+        if malformed_json_msg:
             raise RuntimeError(
-                f"Greptile API request failed after "
-                f"{max_attempts} attempts: {sanitized_msg}"
-            ) from None
+                "Greptile API returned malformed JSON response: "
+                f"{malformed_json_msg}"
+            )
+
+        if failed_error_msg:
+            if failed_attempt >= max_attempts:
+                raise RuntimeError(
+                    f"Greptile API request failed after "
+                    f"{max_attempts} attempts: {failed_error_msg}"
+                )
+            else:
+                raise RuntimeError(
+                    f"Greptile API error after {failed_attempt} attempt(s): "
+                    f"{failed_error_msg}"
+                )
 
         raise RuntimeError("Greptile API request failed unexpectedly.")
 

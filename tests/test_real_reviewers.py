@@ -507,8 +507,64 @@ def test_greptile_invalid_header_exception_handled(monkeypatch, review_request):
         err_msg = str(exc_info.value)
         assert synth_token not in err_msg
         assert "Greptile API error" in err_msg
+
+
+def test_greptile_exception_context_and_credentials_isolation(monkeypatch, review_request):
+    """Verify Greptile API errors do not leak credentials and have None context/cause."""
+    from unittest.mock import MagicMock, patch
+    import requests
+    from benchmark.reviewer import QuotaExceededError
+
+    secret_key = "sk-secret-api-key-12345"
+    github_token = "ghp_secretgithubtoken67890"
+
+    monkeypatch.setenv("GREPTILE_API_KEY", secret_key)
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", github_token)
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    # 1. Test HTTP error containing credentials in message/response
+    mock_resp = MagicMock()
+    mock_resp.status_code = 500
+    http_err = requests.exceptions.HTTPError(
+        f"500 Server Error for URL: https://api.greptile.com/v2/query?key={secret_key}"
+    )
+    http_err.response = mock_resp
+
+    with patch("requests.post", side_effect=http_err) as mock_post:
+        with pytest.raises(RuntimeError) as exc_info:
+            reviewer.review(review_request)
+
+        err_str = str(exc_info.value)
+        assert secret_key not in err_str
+        assert github_token not in err_str
+        assert "[REDACTED]" in err_str
+        assert exc_info.value.__context__ is None
         assert exc_info.value.__cause__ is None
-        assert exc_info.value.__suppress_context__ is True
+        assert mock_post.call_count == 3
+
+    # 2. Test HTTP 429 quota error context
+    mock_resp_429 = MagicMock()
+    mock_resp_429.status_code = 429
+    with patch("requests.post", return_value=mock_resp_429):
+        with pytest.raises(QuotaExceededError) as exc_info_429:
+            reviewer.review(review_request)
+        assert exc_info_429.value.__context__ is None
+        assert exc_info_429.value.__cause__ is None
+
+    # 3. Test malformed JSON response context
+    mock_resp_json = MagicMock()
+    mock_resp_json.status_code = 200
+    mock_resp_json.json.side_effect = ValueError(f"Expecting value with token {secret_key}")
+    with patch("requests.post", return_value=mock_resp_json):
+        with pytest.raises(RuntimeError) as exc_info_json:
+            reviewer.review(review_request)
+        json_err_str = str(exc_info_json.value)
+        assert secret_key not in json_err_str
+        assert exc_info_json.value.__context__ is None
+        assert exc_info_json.value.__cause__ is None
 
 
 def test_real_reviewers_cli_mock(monkeypatch, capsys):
@@ -605,3 +661,68 @@ def test_safe_redirect_session_same_origin_preserves_credentials():
 
     assert prep.headers["Authorization"] == "Bearer secret-api-key"
     assert prep.headers["X-GitHub-Token"] == "secret-gh-token"
+
+
+def test_greptile_token_precedence(monkeypatch, review_request):
+    """Verify GREPTILE_GITHUB_TOKEN takes precedence over GITHUB_TOKEN when both are set."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+
+    # Both set -> GREPTILE_GITHUB_TOKEN wins
+    monkeypatch.setenv("GITHUB_TOKEN", "github-token-val")
+    monkeypatch.setenv("GREPTILE_GITHUB_TOKEN", "greptile-token-val")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+    _, headers, _ = reviewer._build_request_payload(review_request)
+    assert headers["X-GitHub-Token"] == "greptile-token-val"
+
+    # Only GREPTILE_GITHUB_TOKEN set
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    reviewer_only_g = GreptileReviewer(config)
+    _, headers_g, _ = reviewer_only_g._build_request_payload(review_request)
+    assert headers_g["X-GitHub-Token"] == "greptile-token-val"
+
+    # Only GITHUB_TOKEN set (fallback)
+    monkeypatch.delenv("GREPTILE_GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "github-token-val")
+    reviewer_only_gh = GreptileReviewer(config)
+    _, headers_gh, _ = reviewer_only_gh._build_request_payload(review_request)
+    assert headers_gh["X-GitHub-Token"] == "github-token-val"
+
+    # Both missing -> raises ValueError
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="GitHub token"):
+        GreptileReviewer(config)
+
+
+@pytest.mark.parametrize(
+    "bad_header",
+    [
+        "Authorization",
+        "authorization",
+        "AUTHORIZATION",
+        "X-GitHub-Token",
+        "x-github-token",
+        "X-GITHUB-TOKEN",
+    ],
+)
+def test_reviewer_config_rejects_reserved_auth_headers(bad_header):
+    """Verify ReviewerConfig rejects reserved authentication headers in extra_headers case-insensitively."""
+    with pytest.raises(ValueError, match="Reserved authentication header not allowed"):
+        ReviewerConfig(
+            name="greptile",
+            api_key_env="GREPTILE_API_KEY",
+            extra_headers={bad_header: "malicious-override"},
+        )
+
+
+def test_reviewer_config_allows_legitimate_custom_headers():
+    """Verify legitimate custom headers in extra_headers remain fully supported."""
+    config = ReviewerConfig(
+        name="greptile",
+        api_key_env="GREPTILE_API_KEY",
+        extra_headers={"X-Custom-Header": "custom-value", "X-Request-Id": "req-123"},
+    )
+    assert config.extra_headers["X-Custom-Header"] == "custom-value"
+    assert config.extra_headers["X-Request-Id"] == "req-123"

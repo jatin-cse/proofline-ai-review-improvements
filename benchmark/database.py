@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS benchmark_attempts (
     settings_json TEXT NOT NULL DEFAULT '{}',
     result_metadata_json TEXT NOT NULL DEFAULT '{}',
 
+    worker_id TEXT,
+    lease_generation INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at TEXT,
+
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     started_at TEXT,
     finished_at TEXT,
@@ -108,10 +112,31 @@ def connect_database(path="benchmark.sqlite3"):
 def initialize_database(connection):
     """Create benchmark tables and safely migrate existing databases."""
 
-    connection.executescript(SCHEMA)
-
     connection.execute("BEGIN IMMEDIATE")
     try:
+        connection.execute("""
+        CREATE TABLE IF NOT EXISTS benchmark_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            protocol_version TEXT NOT NULL DEFAULT '1',
+            status TEXT NOT NULL DEFAULT 'planned',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            notes TEXT
+        );
+        """)
+
+        connection.execute("""
+        CREATE TABLE IF NOT EXISTS benchmark_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            UNIQUE (run_id, idempotency_key)
+        );
+        """)
+
         columns = {
             row["name"]
             for row in connection.execute(
@@ -119,13 +144,47 @@ def initialize_database(connection):
             ).fetchall()
         }
 
-        if "result_metadata_json" not in columns:
-            connection.execute(
-                """
-                ALTER TABLE benchmark_attempts
-                ADD COLUMN result_metadata_json TEXT NOT NULL DEFAULT '{}'
-                """
-            )
+        required_columns = {
+            "context_condition": "TEXT NOT NULL DEFAULT 'code_only'",
+            "base_commit": "TEXT",
+            "head_commit": "TEXT",
+            "attempt_kind": "TEXT NOT NULL DEFAULT 'initial'",
+            "parent_attempt_id": "INTEGER",
+            "status": "TEXT NOT NULL DEFAULT 'queued'",
+            "trigger_type": "TEXT",
+            "model": "TEXT",
+            "plan": "TEXT",
+            "settings_json": "TEXT NOT NULL DEFAULT '{}'",
+            "result_metadata_json": "TEXT NOT NULL DEFAULT '{}'",
+            "worker_id": "TEXT",
+            "lease_generation": "INTEGER NOT NULL DEFAULT 0",
+            "lease_expires_at": "TEXT",
+            "created_at": "TEXT NOT NULL DEFAULT ''",
+            "started_at": "TEXT",
+            "finished_at": "TEXT",
+            "raw_review": "TEXT",
+            "error_message": "TEXT",
+            "external_review_url": "TEXT",
+        }
+
+        for col_name, col_def in required_columns.items():
+            if col_name not in columns:
+                connection.execute(
+                    f"ALTER TABLE benchmark_attempts ADD COLUMN {col_name} {col_def}"
+                )
+
+        connection.executescript(SCHEMA)
+
+        # Handle legacy running attempts with NULL lease expiration: assign a 5-minute grace period
+        connection.execute(
+            """
+            UPDATE benchmark_attempts
+            SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+300 seconds'),
+                lease_generation = CASE WHEN lease_generation = 0 THEN 1 ELSE lease_generation END
+            WHERE status = 'running'
+              AND lease_expires_at IS NULL
+            """
+        )
 
         connection.commit()
     except Exception:
