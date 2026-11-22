@@ -726,3 +726,222 @@ def test_reviewer_config_allows_legitimate_custom_headers():
     )
     assert config.extra_headers["X-Custom-Header"] == "custom-value"
     assert config.extra_headers["X-Request-Id"] == "req-123"
+
+
+def test_greptile_base_url_default(monkeypatch, review_request):
+    """Verify Greptile defaults to https://api.greptile.com/v2 when base_url is None."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url=None)
+    reviewer = GreptileReviewer(config)
+    endpoint, _, _ = reviewer._build_request_payload(review_request)
+    assert endpoint == "https://api.greptile.com/v2/query"
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://api.greptile.com/v2",
+        "https://attacker-controlled.com/v2",
+        "https://api.greptile.com:8443/v2",
+        "https://user:pass@api.greptile.com/v2",
+        "https://api.greptile.com/v2?leak=true",
+        "https://api.greptile.com/v2#fragment",
+        "not-a-url",
+        "ftp://api.greptile.com/v2",
+        "",
+        "   ",
+    ],
+)
+def test_greptile_base_url_rejects_untrusted_or_malformed(monkeypatch, bad_url):
+    """Verify Greptile rejects untrusted, HTTP, non-standard port, credentialed, or malformed base URLs."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url=bad_url)
+    with pytest.raises(ValueError):
+        GreptileReviewer(config)
+
+
+def test_greptile_trusted_origin_allowlist(monkeypatch, review_request):
+    """Verify custom Greptile endpoints are supported only when added to trusted allowlist."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+
+    custom_origin = "https://trusted-internal.greptile.com/v2"
+
+    # Without allowlist, should be rejected
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url=custom_origin)
+    with pytest.raises(ValueError, match="not in the trusted allowlist"):
+        GreptileReviewer(config)
+
+    # Add to trusted allowlist
+    GreptileReviewer.add_trusted_origin("https://trusted-internal.greptile.com")
+
+    reviewer = GreptileReviewer(config)
+    endpoint, _, _ = reviewer._build_request_payload(review_request)
+    assert endpoint == "https://trusted-internal.greptile.com/v2/query"
+
+
+def test_greptile_base_url_validated_before_credentials(monkeypatch):
+    """Verify base_url is validated before checking API key / credentials."""
+    monkeypatch.delenv("GREPTILE_API_KEY", raising=False)
+
+    # Even without API key, an untrusted base_url raises ValueError immediately on base_url check
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://evil.com/v2")
+    with pytest.raises(ValueError, match="not in the trusted allowlist"):
+        GreptileReviewer(config)
+
+
+@pytest.fixture(autouse=True)
+def reset_greptile_allowed_origins():
+    """Ensure Greptile trusted origins allowlist is reset after each test for isolation."""
+    original = GreptileReviewer._ALLOWED_GREPTILE_ORIGINS.copy()
+    yield
+    GreptileReviewer._ALLOWED_GREPTILE_ORIGINS = original
+
+
+@pytest.mark.parametrize(
+    "bad_origin",
+    [
+        "http://trusted.greptile.com",
+        "https://user:pass@trusted.greptile.com",
+        "https://trusted.greptile.com:8443",
+        "https://trusted.greptile.com/subpath",
+        "https://trusted.greptile.com?query=1",
+        "https://trusted.greptile.com#frag",
+        "not-a-url",
+        "",
+        "   ",
+    ],
+)
+def test_greptile_add_trusted_origin_rejects_invalid(bad_origin):
+    """Verify add_trusted_origin rejects non-HTTPS, credentials, ports, paths, query/fragments, and malformed inputs."""
+    with pytest.raises(ValueError):
+        GreptileReviewer.add_trusted_origin(bad_origin)
+
+
+def test_greptile_rejected_url_never_invokes_post(monkeypatch, review_request):
+    """Verify rejected base URLs never invoke requests.post or transmit credentials."""
+    from unittest.mock import patch
+    monkeypatch.setenv("GREPTILE_API_KEY", "secret-key-123")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", "secret-gh-token")
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://evil.com/v2")
+
+    with patch("requests.post") as mock_post:
+        with pytest.raises(ValueError):
+            reviewer = GreptileReviewer(config)
+            reviewer.review(review_request)
+        assert mock_post.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "auth_header",
+    [
+        "Authorization",
+        "authorization",
+        "AUTHORIZATION",
+        "X-GitHub-Token",
+        "x-github-token",
+        "X-GITHUB-TOKEN",
+    ],
+)
+def test_reviewer_config_rejects_mixed_case_and_lowercase_auth_override(auth_header):
+    """Verify extra_headers rejects authentication header overrides across all case variations."""
+    with pytest.raises(ValueError, match="Reserved authentication header not allowed"):
+        ReviewerConfig(
+            name="greptile",
+            api_key_env="GREPTILE_API_KEY",
+            extra_headers={auth_header: "forged-token"},
+        )
+
+
+def test_greptile_base_url_rejects_unexpected_path(monkeypatch):
+    """Verify Greptile rejects trusted hostnames with unexpected paths like /attacker-controlled-path."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-dummy")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://api.greptile.com/attacker-controlled-path")
+    with pytest.raises(ValueError, match="path must be '/v2'"):
+        GreptileReviewer(config)
+
+
+def test_greptile_base_url_allows_valid_v2_path(monkeypatch, review_request):
+    """Verify Greptile allows trusted hostnames with valid /v2 path (with or without trailing slash)."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-dummy")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+
+    for valid_url in ["https://api.greptile.com/v2", "https://api.greptile.com/v2/"]:
+        config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url=valid_url)
+        reviewer = GreptileReviewer(config)
+        endpoint, _, _ = reviewer._build_request_payload(review_request)
+        assert endpoint == "https://api.greptile.com/v2/query"
+
+
+def test_greptile_rejected_url_never_reaches_session_post(monkeypatch, review_request):
+    """Verify rejected URL never reaches session POST or HTTP post method."""
+    from unittest.mock import patch
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-dummy")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", "dummy-gh-token")
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://api.greptile.com/attacker-controlled-path")
+
+    with patch("requests.post") as mock_post:
+        with pytest.raises(ValueError):
+            reviewer = GreptileReviewer(config)
+            reviewer.review(review_request)
+        assert mock_post.call_count == 0
+
+
+def test_greptile_valid_request_uses_trusted_url_and_headers(monkeypatch, review_request):
+    """Verify valid request uses trusted URL and expected authentication headers (dummy credentials only)."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "dummy-api-key-999")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_TOKEN", "dummy-github-token-888")
+
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://api.greptile.com/v2")
+    reviewer = GreptileReviewer(config)
+
+    endpoint, headers, payload = reviewer._build_request_payload(review_request)
+    assert endpoint == "https://api.greptile.com/v2/query"
+    assert headers["Authorization"] == "Bearer dummy-api-key-999"
+    assert headers["X-GitHub-Token"] == "dummy-github-token-888"
+
+
+@pytest.mark.parametrize(
+    "invalid_path_url",
+    [
+        "https://api.greptile.com/v2//",
+        "https://api.greptile.com/v2///",
+        "https://api.greptile.com/v3",
+        "https://api.greptile.com/v2/extra",
+        "https://api.greptile.com/",
+        "https://api.greptile.com",
+    ],
+)
+def test_greptile_base_url_rejects_invalid_paths(monkeypatch, invalid_path_url):
+    """Verify Greptile rejects paths other than exact /v2 and /v2/."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-dummy")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url=invalid_path_url)
+    with pytest.raises(ValueError, match="path must be '/v2'"):
+        GreptileReviewer(config)
+
+
+@pytest.mark.parametrize(
+    "userinfo_url",
+    [
+        "https://@api.greptile.com/v2",
+        "https://user:@api.greptile.com/v2",
+        "https://:pass@api.greptile.com/v2",
+        "https://user:pass@api.greptile.com/v2",
+    ],
+)
+def test_greptile_base_url_rejects_userinfo(monkeypatch, userinfo_url):
+    """Verify Greptile rejects embedded URL user-info even when username or password is empty."""
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-dummy")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url=userinfo_url)
+    with pytest.raises(ValueError, match="embedded username or password credentials"):
+        GreptileReviewer(config)

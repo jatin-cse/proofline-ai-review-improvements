@@ -181,7 +181,113 @@ class GreptileReviewer(BaseRealReviewer):
     directly.
     """
 
+    _ALLOWED_GREPTILE_ORIGINS = {"api.greptile.com"}
+
+    @classmethod
+    def add_trusted_origin(cls, origin: str):
+        """Add a trusted origin to the allowed Greptile base URL origins."""
+        if not origin or not isinstance(origin, str) or not origin.strip():
+            raise ValueError("Origin must be a non-empty string.")
+        raw_origin = origin.strip()
+        if "?" in raw_origin or "#" in raw_origin:
+            raise ValueError("Origin cannot contain query strings or fragments.")
+
+        try:
+            parsed = urlparse(raw_origin)
+        except Exception as e:
+            raise ValueError(f"Malformed origin URL: {e}") from e
+
+        if parsed.scheme.lower() != "https":
+            raise ValueError(f"Origin must use https scheme, got: '{parsed.scheme}'")
+
+        if not parsed.netloc:
+            raise ValueError("Origin missing hostname/netloc.")
+
+        if parsed.username or parsed.password:
+            raise ValueError("Origin cannot contain embedded credentials.")
+
+        try:
+            port = parsed.port
+        except (ValueError, TypeError, OverflowError) as e:
+            raise ValueError(f"Malformed origin port: {e}") from e
+
+        if port is not None and port != 443:
+            raise ValueError(f"Origin port must be 443 or default, got: {port}")
+
+        if parsed.query or parsed.fragment:
+            raise ValueError("Origin cannot contain query strings or fragments.")
+
+        if parsed.path and parsed.path != "/":
+            raise ValueError(f"Origin cannot contain subpaths, got path: '{parsed.path}'")
+
+        try:
+            hostname = parsed.hostname
+        except (ValueError, TypeError) as e:
+            raise ValueError(f"Malformed origin hostname: {e}") from e
+
+        if not hostname:
+            raise ValueError("Origin missing hostname.")
+
+        cls._ALLOWED_GREPTILE_ORIGINS.add(hostname.lower())
+
+    def _validate_base_url(self, base_url: str | None) -> str:
+        """Validate Greptile base URL against strict trust boundaries and allowlist."""
+        if base_url is None:
+            return "https://api.greptile.com/v2"
+
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("Greptile base_url cannot be empty or blank.")
+
+        raw_url = base_url.strip()
+        if "?" in raw_url or "#" in raw_url:
+            raise ValueError("Greptile base_url cannot contain query strings or fragments.")
+
+        try:
+            parsed = urlparse(raw_url)
+        except Exception as e:
+            raise ValueError(f"Malformed Greptile base_url: {e}") from e
+
+        if parsed.scheme.lower() != "https":
+            raise ValueError(f"Greptile base_url must use https scheme, got: '{parsed.scheme}'")
+
+        if not parsed.netloc:
+            raise ValueError("Greptile base_url missing hostname/netloc.")
+
+        if "@" in parsed.netloc or parsed.username or parsed.password:
+            raise ValueError("Greptile base_url cannot contain embedded username or password credentials.")
+
+        try:
+            port = parsed.port
+        except (ValueError, TypeError, OverflowError) as e:
+            raise ValueError(f"Malformed Greptile base_url port: {e}") from e
+
+        if port is not None and port != 443:
+            raise ValueError(f"Greptile base_url port must be 443 or default, got: {port}")
+
+        if parsed.query or parsed.fragment:
+            raise ValueError("Greptile base_url cannot contain query strings or fragments.")
+
+        if parsed.path not in ("/v2", "/v2/"):
+            raise ValueError(f"Greptile base_url path must be '/v2' or '/v2/', got: '{parsed.path}'")
+
+        try:
+            hostname = parsed.hostname
+        except (ValueError, TypeError) as e:
+            raise ValueError(f"Malformed Greptile base_url hostname: {e}") from e
+
+        if not hostname:
+            raise ValueError("Greptile base_url missing hostname.")
+
+        hostname_lower = hostname.lower()
+        if hostname_lower not in self._ALLOWED_GREPTILE_ORIGINS:
+            raise ValueError(f"Greptile base_url hostname '{hostname_lower}' is not in the trusted allowlist.")
+
+        return raw_url.rstrip("/")
+
     def _validate_config(self):
+        # Validate base URL first before touching api_key or tokens
+        self._validate_base_url(self.config.base_url)
+
         api_key = self.config.get_api_key()
 
         if not api_key:
@@ -273,7 +379,7 @@ class GreptileReviewer(BaseRealReviewer):
         """Construct the endpoint URL, headers, and payload."""
 
         api_key = self.config.get_api_key()
-        base_url = self.config.base_url or "https://api.greptile.com/v2"
+        base_url = self._validate_base_url(self.config.base_url)
         endpoint = f"{base_url}/query"
 
         repo_identifier = os.environ.get("GREPTILE_REPOSITORY")

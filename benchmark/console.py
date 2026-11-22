@@ -103,8 +103,8 @@ def main(argv=None):
     status_parser.add_argument("--url")
     status_parser.add_argument("--worker-id")
     status_parser.add_argument("--lease-generation", type=int)
-    status_parser.add_argument("--override", action="store_true")
-    status_parser.add_argument("--reason")
+    status_parser.add_argument("--override", action="store_true", help="Explicit trusted local operator override (bypasses worker ownership/lease checks for emergency recovery).")
+    status_parser.add_argument("--reason", help="Mandatory nonempty audit reason required when using --override.")
 
     coverage_parser = subparsers.add_parser(
         "coverage",

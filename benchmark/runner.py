@@ -176,14 +176,20 @@ def run_review(
 
         connection.execute("BEGIN IMMEDIATE")
         try:
-            # Verify ownership before writing results
+            # Verify ownership and lease expiration before writing results
+            current_time = connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]
             row = connection.execute(
-                "SELECT worker_id, lease_generation FROM benchmark_attempts WHERE id = ?",
+                "SELECT worker_id, lease_generation, lease_expires_at FROM benchmark_attempts WHERE id = ?",
                 (attempt_id,),
             ).fetchone()
-            if row["worker_id"] != worker_id or row["lease_generation"] != lease_generation:
+            if (
+                row["worker_id"] != worker_id
+                or row["lease_generation"] != lease_generation
+                or row["lease_expires_at"] is None
+                or row["lease_expires_at"] < current_time
+            ):
                 connection.rollback()
-                raise RuntimeError("Ownership lost prior to result persistence.")
+                raise RuntimeError("Ownership lost or lease expired prior to result persistence.")
 
             connection.execute(
                 """

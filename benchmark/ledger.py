@@ -287,27 +287,33 @@ def update_attempt_status(
         if attempt is None:
             raise ValueError("Attempt does not exist.")
 
-        # Enforce worker ownership or explicit administrative override for terminal transitions if worker is assigned
-        if new_status in {"completed", "failed", "quota_limited", "interrupted"}:
-            if attempt["worker_id"] is not None:
-                if override:
-                    if not reason or not isinstance(reason, str) or not reason.strip():
-                        raise ValueError("Administrative override requires a nonempty reason.")
-                    audit_prefix = f"[ADMIN OVERRIDE: {reason.strip()}] "
-                    error_message = audit_prefix + (error_message or "")
-                else:
-                    if worker_id is None or lease_generation is None:
-                        raise ValueError(
-                            "Unauthorized status update: valid worker_id and lease_generation "
-                            "are required for worker-owned terminal transitions unless an explicit administrative override is provided."
-                        )
+        # Enforce worker ownership or explicit administrative override if worker is assigned or transitioning from interrupted to running
+        requires_auth = (
+            attempt["worker_id"] is not None
+            or (attempt["status"] == "interrupted" and new_status == "running")
+        )
+
+        if requires_auth and new_status in {"completed", "failed", "quota_limited", "interrupted", "running"}:
+            if override:
+                if not reason or not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("Administrative override requires a nonempty reason.")
+                audit_prefix = f"[ADMIN OVERRIDE: {reason.strip()}] "
+                error_message = audit_prefix + (error_message or "")
+            else:
+                if worker_id is None or lease_generation is None:
+                    raise ValueError(
+                        "Unauthorized status update: valid worker_id and lease_generation "
+                        "are required for worker-owned transitions unless an explicit administrative override is provided."
+                    )
+                if attempt["worker_id"] is not None and attempt["worker_id"] != worker_id:
+                    connection.rollback()
+                    return False
+                if attempt["lease_generation"] != lease_generation:
+                    connection.rollback()
+                    return False
+                if attempt["lease_expires_at"] is not None:
                     current_time = connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]
-                    if (
-                        attempt["worker_id"] != worker_id
-                        or attempt["lease_generation"] != lease_generation
-                        or attempt["lease_expires_at"] is None
-                        or attempt["lease_expires_at"] < current_time
-                    ):
+                    if attempt["lease_expires_at"] < current_time:
                         connection.rollback()
                         return False
 
@@ -326,12 +332,19 @@ def update_attempt_status(
                 """
                 UPDATE benchmark_attempts
                 SET status = ?,
+                    worker_id = COALESCE(?, worker_id),
+                    lease_expires_at = COALESCE(?, lease_expires_at),
                     started_at = COALESCE(started_at,
                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                     finished_at = NULL
                 WHERE id = ?
                 """,
-                (new_status, attempt_id),
+                (
+                    new_status,
+                    worker_id if (worker_id is not None and not override) else None,
+                    connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+300 seconds')").fetchone()[0] if (worker_id is not None and not override) else None,
+                    attempt_id,
+                ),
             )
 
         elif new_status in {
@@ -369,7 +382,7 @@ def update_attempt_status(
 
 
 def recover_expired_attempts(connection, run_id):
-    """Mark running attempts with expired or null leases as interrupted."""
+    """Mark running attempts with expired or null leases as interrupted and invalidate worker ownership."""
 
     connection.execute("BEGIN IMMEDIATE")
     try:
@@ -377,7 +390,10 @@ def recover_expired_attempts(connection, run_id):
             """
             UPDATE benchmark_attempts
             SET status = 'interrupted',
-                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                worker_id = NULL,
+                lease_expires_at = NULL,
+                lease_generation = lease_generation + 1
             WHERE run_id = ?
               AND status = 'running'
               AND (

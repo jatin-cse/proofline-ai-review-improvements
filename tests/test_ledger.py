@@ -719,6 +719,131 @@ def test_benchmark_runs_legacy_migration(tmp_path):
     conn.close()
 
 
+def test_legacy_table_foreign_keys_and_orphan_rejection(tmp_path):
+    """Verify legacy table lacking foreign keys is migrated with FKs and orphan rows are rejected."""
+    db_path = tmp_path / "legacy_fk.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Run 1');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key)
+        VALUES (1, 999, 'mock', '01', 'orphan-key');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    with pytest.raises(ValueError, match="orphan row"):
+        initialize_database(conn)
+    conn.close()
+
+
+def test_interrupted_to_running_transition_requires_ownership(db):
+    """Verify transitioning an attempt back to running from interrupted requires valid worker ownership/lease."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+    c = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
+    update_attempt_status(db, attempt_id, "interrupted", worker_id="worker-1", lease_generation=c[1])
+
+    success = update_attempt_status(
+        db, attempt_id, "running", worker_id="wrong-worker", lease_generation=c[1]
+    )
+    assert success is False
+
+    success_correct = update_attempt_status(
+        db, attempt_id, "running", worker_id="worker-1", lease_generation=c[1]
+    )
+    assert success_correct is True
+
+
+def test_admin_override_requires_nonempty_reason(db):
+    """Verify administrative override requires a nonempty reason and sets audit prefix."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+    c = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
+
+    with pytest.raises(ValueError, match="Administrative override requires a nonempty reason"):
+        update_attempt_status(db, attempt_id, "failed", override=True, reason="")
+
+    success = update_attempt_status(
+        db, attempt_id, "failed", error_message="original error", override=True, reason="operator intervention"
+    )
+    assert success is True
+    attempt = get_attempt(db, attempt_id)
+    assert "[ADMIN OVERRIDE: operator intervention]" in attempt["error_message"]
+
+
+def test_recovered_interrupted_attempt_authorization(db):
+    """Verify recovered interrupted attempt with worker_id=NULL enforces authorization and supports overrides."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+    c = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
+
+    # Force expire lease and recover via recover_expired_attempts (which sets worker_id=NULL, lease_expires_at=NULL, increments lease_generation)
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = datetime('now', '-1 minute') WHERE id = ?", (attempt_id,))
+    db.commit()
+    recover_expired_attempts(db, run_id)
+
+    att = get_attempt(db, attempt_id)
+    assert att["status"] == "interrupted"
+    assert att["worker_id"] is None
+    new_gen = att["lease_generation"]
+
+    # 1. worker_id=None must raise ValueError (cannot bypass authorization)
+    with pytest.raises(ValueError, match="Unauthorized status update"):
+        update_attempt_status(db, attempt_id, "running", worker_id=None, lease_generation=new_gen)
+
+    # 2. Wrong lease generation returns False
+    res = update_attempt_status(db, attempt_id, "running", worker_id="worker-1", lease_generation=new_gen - 99)
+    assert res is False
+
+    # 3. Correct worker_id and lease_generation succeeds
+    res = update_attempt_status(db, attempt_id, "running", worker_id="worker-1", lease_generation=new_gen)
+    assert res is True
+    assert get_attempt(db, attempt_id)["status"] == "running"
+
+    # Re-interrupt for override test
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = datetime('now', '-1 minute') WHERE id = ?", (attempt_id,))
+    db.commit()
+    recover_expired_attempts(db, run_id)
+
+    # 4. Override without reason raises ValueError
+    with pytest.raises(ValueError, match="Administrative override requires a nonempty reason"):
+        update_attempt_status(db, attempt_id, "running", override=True, reason="   ")
+
+    # 5. Override with valid reason succeeds with worker_id=None
+    res = update_attempt_status(db, attempt_id, "running", override=True, reason="Emergency operator resume")
+    assert res is True
+    assert get_attempt(db, attempt_id)["status"] == "running"
+
+
+
+def test_recovery_invalidates_stale_worker_generation(db):
+    """Verify recovery sets worker_id to NULL, clears lease, and increments lease_generation."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+    _, gen = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=1)
+
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = datetime('now', '-1 minute') WHERE id = ?", (attempt_id,))
+    db.commit()
+
+    count = recover_expired_attempts(db, run_id)
+    assert count == 1
+
+    attempt = get_attempt(db, attempt_id)
+    assert attempt["status"] == "interrupted"
+    assert attempt["worker_id"] is None
+    assert attempt["lease_expires_at"] is None
+    assert attempt["lease_generation"] == gen + 1
+
+
+
 def test_legacy_migration_duplicate_idempotency_failure(tmp_path):
     """Test that duplicate legacy idempotency records raise ValueError during migration without deleting or modifying records."""
     db_path = tmp_path / "legacy_dup.sqlite3"

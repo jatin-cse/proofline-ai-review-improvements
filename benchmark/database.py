@@ -194,7 +194,123 @@ def initialize_database(connection):
                     f"ALTER TABLE benchmark_attempts ADD COLUMN {col_name} {col_def}"
                 )
 
+        # Check if benchmark_attempts lacks foreign keys and perform safe table reconstruction
+        att_exists = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='benchmark_attempts'"
+        ).fetchone()
+        if att_exists:
+            duplicates = connection.execute(
+                """
+                SELECT run_id, idempotency_key, COUNT(*) as cnt
+                FROM benchmark_attempts
+                GROUP BY run_id, idempotency_key
+                HAVING cnt > 1
+                """
+            ).fetchall()
+
+            if duplicates:
+                conflict_info = ", ".join(
+                    f"(run_id={d['run_id']}, idempotency_key='{d['idempotency_key']}', count={d['cnt']})"
+                    for d in duplicates
+                )
+                raise ValueError(
+                    "Cannot apply unique constraint on benchmark_attempts(run_id, idempotency_key): "
+                    f"pre-existing duplicate records found: {conflict_info}"
+                )
+
+            fk_list = connection.execute("PRAGMA foreign_key_list(benchmark_attempts)").fetchall()
+            has_run_fk = any(fk["table"] == "benchmark_runs" for fk in fk_list)
+            if not has_run_fk:
+                orphans = connection.execute(
+                    "SELECT COUNT(*) FROM benchmark_attempts WHERE run_id NOT IN (SELECT id FROM benchmark_runs)"
+                ).fetchone()[0]
+                if orphans > 0:
+                    raise ValueError(
+                        f"Cannot migrate legacy benchmark_attempts: {orphans} orphan row(s) found without matching benchmark_runs."
+                    )
+                parent_orphans = connection.execute(
+                    "SELECT COUNT(*) FROM benchmark_attempts WHERE parent_attempt_id IS NOT NULL AND parent_attempt_id NOT IN (SELECT id FROM benchmark_attempts)"
+                ).fetchone()[0]
+                if parent_orphans > 0:
+                    raise ValueError(
+                        f"Cannot migrate legacy benchmark_attempts: {parent_orphans} orphan row(s) found without matching parent attempts."
+                    )
+
+                connection.execute("""
+                    CREATE TABLE benchmark_attempts_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id INTEGER NOT NULL,
+                        provider TEXT NOT NULL,
+                        case_id TEXT NOT NULL,
+                        context_condition TEXT NOT NULL DEFAULT 'code_only',
+                        base_commit TEXT,
+                        head_commit TEXT,
+                        attempt_kind TEXT NOT NULL DEFAULT 'initial' CHECK (attempt_kind IN ('initial', 'retry', 'repeat')),
+                        parent_attempt_id INTEGER,
+                        idempotency_key TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'queued' CHECK (
+                            status IN (
+                                'queued',
+                                'running',
+                                'completed',
+                                'failed',
+                                'interrupted',
+                                'quota_limited',
+                                'unattempted'
+                            )
+                        ),
+                        trigger_type TEXT,
+                        model TEXT,
+                        plan TEXT,
+                        settings_json TEXT NOT NULL DEFAULT '{}',
+                        result_metadata_json TEXT NOT NULL DEFAULT '{}',
+                        worker_id TEXT,
+                        lease_generation INTEGER NOT NULL DEFAULT 0,
+                        lease_expires_at TEXT,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                        started_at TEXT,
+                        finished_at TEXT,
+                        raw_review TEXT,
+                        error_message TEXT,
+                        external_review_url TEXT,
+                        FOREIGN KEY (run_id)
+                            REFERENCES benchmark_runs(id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (parent_attempt_id)
+                            REFERENCES benchmark_attempts_new(id)
+                            ON DELETE RESTRICT,
+                        UNIQUE (run_id, idempotency_key),
+                        CHECK (
+                            (attempt_kind = 'initial' AND parent_attempt_id IS NULL)
+                            OR
+                            (attempt_kind IN ('retry', 'repeat') AND parent_attempt_id IS NOT NULL)
+                        )
+                    );
+                """)
+                cols = [row["name"] for row in connection.execute("PRAGMA table_info(benchmark_attempts)").fetchall()]
+                existing_cols_set = set(cols)
+                new_table_cols = [
+                    "id", "run_id", "provider", "case_id", "context_condition",
+                    "base_commit", "head_commit", "attempt_kind", "parent_attempt_id",
+                    "idempotency_key", "status", "trigger_type", "model", "plan",
+                    "settings_json", "result_metadata_json", "worker_id",
+                    "lease_generation", "lease_expires_at", "created_at",
+                    "started_at", "finished_at", "raw_review", "error_message",
+                    "external_review_url"
+                ]
+                transfer_cols = [c for c in new_table_cols if c in existing_cols_set]
+                transfer_cols_str = ", ".join(transfer_cols)
+                connection.execute(
+                    f"INSERT INTO benchmark_attempts_new ({transfer_cols_str}) SELECT {transfer_cols_str} FROM benchmark_attempts"
+                )
+                connection.execute("DROP TABLE benchmark_attempts")
+                connection.execute("ALTER TABLE benchmark_attempts_new RENAME TO benchmark_attempts")
+
         connection.executescript(SCHEMA)
+
+        fk_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_violations:
+            raise ValueError(f"Foreign key check failed after migration: {fk_violations}")
 
         # Check for existing duplicate (run_id, idempotency_key) groups before creating unique index
         duplicates = connection.execute(
