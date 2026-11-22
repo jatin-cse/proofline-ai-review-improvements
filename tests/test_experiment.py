@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import tempfile
 from unittest.mock import patch
 
@@ -214,6 +215,269 @@ def test_create_experiment_config_from_env(monkeypatch):
     assert config.provider == "greptile"
     assert config.model == "claude-3"
     assert config.plan == "starter"
+
+
+def test_apply_patch_isolated_worktree_comprehensive(tmp_path):
+    """Test apply_patch using isolated worktree with staged changes, unstaged mods, untracked files, new files, and verification."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    file_a = repo_dir / "file_a.py"
+    file_a.write_text("print('hello')\n")
+    run_git("add", "file_a.py")
+    run_git("commit", "-m", "Initial commit")
+
+    # Pre-existing state in original working tree
+    file_staged = repo_dir / "staged.py"
+    file_staged.write_text("staged content\n")
+    run_git("add", "staged.py")
+
+    file_a.write_text("print('hello modified unstaged')\n")
+
+    file_untracked = repo_dir / "untracked.py"
+    file_untracked.write_text("untracked content\n")
+
+    case_dir = repo_dir / "cases" / "01"
+    case_dir.mkdir(parents=True)
+    patch_path = case_dir / "change.patch"
+
+    patch_content = (
+        "diff --git a/file_a.py b/file_a.py\n"
+        "--- a/file_a.py\n"
+        "+++ b/file_a.py\n"
+        "@@ -1 +1 @@\n"
+        "-print('hello')\n"
+        "+print('hello patched')\n"
+        "diff --git a/file_b.py b/file_b.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/file_b.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+print('new file b')\n"
+    )
+    patch_path.write_text(patch_content)
+
+    db_path = str(tmp_path / "test.sqlite3")
+    runner = ExperimentRunner(db_path=db_path, repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    head_commit = runner.apply_patch(patch_path)
+    assert len(head_commit) == 40
+
+    show_res = subprocess.run(
+        ["git", "show", "--name-only", "--pretty=", head_commit],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    changed_files = [line.strip() for line in show_res.stdout.splitlines() if line.strip()]
+    assert set(changed_files) == {"file_a.py", "file_b.py"}
+
+    assert file_a.read_text() == "print('hello modified unstaged')\n"
+    assert file_staged.read_text() == "staged content\n"
+    assert file_untracked.read_text() == "untracked content\n"
+
+
+def test_apply_patch_failure_and_cleanup(tmp_path):
+    """Test patch application failure cleans up and leaves original repo intact."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    file_a = repo_dir / "file_a.py"
+    file_a.write_text("print('hello')\n")
+    run_git("add", "file_a.py")
+    run_git("commit", "-m", "Initial")
+
+    case_dir = repo_dir / "cases" / "02"
+    case_dir.mkdir(parents=True)
+    invalid_patch = case_dir / "change.patch"
+    invalid_patch.write_text("invalid patch content\n")
+
+    db_path = str(tmp_path / "test.sqlite3")
+    runner = ExperimentRunner(db_path=db_path, repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.apply_patch(invalid_patch)
+
+
+def test_apply_patch_commit_failure(tmp_path):
+    """Test commit failure when patch is empty."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    file_a = repo_dir / "file_a.py"
+    file_a.write_text("print('hello')\n")
+    run_git("add", "file_a.py")
+    run_git("commit", "-m", "Initial")
+
+    case_dir = repo_dir / "cases" / "03"
+    case_dir.mkdir(parents=True)
+    empty_patch = case_dir / "change.patch"
+    empty_patch.write_text("")
+
+    db_path = str(tmp_path / "test.sqlite3")
+    runner = ExperimentRunner(db_path=db_path, repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.apply_patch(empty_patch)
+
+
+def test_apply_patch_worktree_remove_failure_surfaces_error(tmp_path):
+    """Test that when git worktree remove fails, branch is not deleted, directory is not manually removed, and error is surfaced."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    file_a = repo_dir / "file_a.py"
+    file_a.write_text("print('hello')\n")
+    run_git("add", "file_a.py")
+    run_git("commit", "-m", "Initial")
+
+    case_dir = repo_dir / "cases" / "01"
+    case_dir.mkdir(parents=True)
+    patch_path = case_dir / "change.patch"
+    patch_path.write_text(
+        "diff --git a/file_a.py b/file_a.py\n"
+        "--- a/file_a.py\n"
+        "+++ b/file_a.py\n"
+        "@@ -1 +1 @@\n"
+        "-print('hello')\n"
+        "+print('patched')\n"
+    )
+
+    runner = ExperimentRunner(db_path=str(tmp_path / "test.sqlite3"), repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    original_run = subprocess.run
+
+    def mock_run(cmd, *args, **kwargs):
+        if "worktree" in cmd and "remove" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, output="simulated worktree remove failure")
+        return original_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=mock_run):
+        with pytest.raises(RuntimeError, match="Worktree or branch cleanup failed"):
+            runner.apply_patch(patch_path)
+
+
+def test_apply_patch_primary_exception_with_cleanup_failure(tmp_path):
+    """Test that primary exception is raised and cleanup failure error is added as a note."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    file_a = repo_dir / "file_a.py"
+    file_a.write_text("print('hello')\n")
+    run_git("add", "file_a.py")
+    run_git("commit", "-m", "Initial")
+
+    case_dir = repo_dir / "cases" / "02"
+    case_dir.mkdir(parents=True)
+    invalid_patch = case_dir / "change.patch"
+    invalid_patch.write_text("invalid patch\n")
+
+    runner = ExperimentRunner(db_path=str(tmp_path / "test.sqlite3"), repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    original_run = subprocess.run
+
+    def mock_run(cmd, *args, **kwargs):
+        if "worktree" in cmd and "remove" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, output="simulated worktree remove failure")
+        return original_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=mock_run):
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            runner.apply_patch(invalid_patch)
+
+        notes = getattr(exc_info.value, "__notes__", [])
+        assert any("Worktree or branch cleanup failed" in note for note in notes)
+
+
+def test_apply_patch_branch_deletion_failure_surfaces_error(tmp_path):
+    """Test branch deletion failure after successful worktree removal surfaces error."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    file_a = repo_dir / "file_a.py"
+    file_a.write_text("print('hello')\n")
+    run_git("add", "file_a.py")
+    run_git("commit", "-m", "Initial")
+
+    case_dir = repo_dir / "cases" / "01"
+    case_dir.mkdir(parents=True)
+    patch_path = case_dir / "change.patch"
+    patch_path.write_text(
+        "diff --git a/file_a.py b/file_a.py\n"
+        "--- a/file_a.py\n"
+        "+++ b/file_a.py\n"
+        "@@ -1 +1 @@\n"
+        "-print('hello')\n"
+        "+print('patched')\n"
+    )
+
+    runner = ExperimentRunner(db_path=str(tmp_path / "test.sqlite3"), repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    original_run = subprocess.run
+
+    def mock_run(cmd, *args, **kwargs):
+        if "branch" in cmd and "-D" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, output="simulated branch delete failure")
+        return original_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=mock_run):
+        with pytest.raises(RuntimeError, match="Worktree or branch cleanup failed"):
+            runner.apply_patch(patch_path)
 
 
 if __name__ == "__main__":

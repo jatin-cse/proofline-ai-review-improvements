@@ -230,9 +230,10 @@ def update_attempt_status(
                 """
                 UPDATE benchmark_attempts
                 SET status = ?,
-                    finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    finished_at = COALESCE(finished_at,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                     raw_review = COALESCE(raw_review, ?),
-                    error_message = ?,
+                    error_message = COALESCE(?, error_message),
                     external_review_url = COALESCE(?, external_review_url)
                 WHERE id = ?
                 """,

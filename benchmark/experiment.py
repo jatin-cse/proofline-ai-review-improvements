@@ -3,6 +3,8 @@
 import json
 import subprocess
 import os
+import tempfile
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -67,8 +69,9 @@ class ExperimentRunner:
 
     CASE_DIR = Path("cases")
 
-    def __init__(self, db_path: str = "benchmark.sqlite3"):
+    def __init__(self, db_path: str = "benchmark.sqlite3", repository_path: str | Path = "."):
         self.db_path = db_path
+        self.repository_path = Path(repository_path)
         self.db = connect_database(db_path)
         initialize_database(self.db)
 
@@ -116,7 +119,7 @@ class ExperimentRunner:
         """Get the current git commit as base."""
         try:
             result = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
+                ["git", "-C", str(self.repository_path), "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -126,29 +129,87 @@ class ExperimentRunner:
             return "unknown"
 
     def apply_patch(self, patch_path: Path) -> str:
-        """Apply a patch and return the new commit hash."""
-        # Create a temporary branch for this case
-        branch_name = f"benchmark-case-{patch_path.parent.name}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        """Apply a patch in an isolated temporary worktree and return the new commit hash."""
+        base_commit = self.get_base_commit()
+        case_id = patch_path.parent.name
+        timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
+        branch_name = f"benchmark-tmp-{case_id}-{timestamp}"
 
-        subprocess.run(["git", "checkout", "-b", branch_name], check=True, capture_output=True)
-        subprocess.run(["git", "apply", str(patch_path)], check=True, capture_output=True)
-        subprocess.run(["git", "add", "-A"], check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", f"Apply case {patch_path.parent.name}"], check=True, capture_output=True)
+        worktree_dir = tempfile.mkdtemp(prefix=f"benchmark-wt-{case_id}-")
+        worktree_path = Path(worktree_dir)
 
-        # Get the new commit hash
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        head_commit = result.stdout.strip()
+        exc = None
+        try:
+            # Create uniquely named temporary branch and worktree based on base_commit
+            subprocess.run(
+                ["git", "-C", str(self.repository_path), "worktree", "add", "-b", branch_name, str(worktree_path), base_commit],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
-        # Go back to original branch
-        subprocess.run(["git", "checkout", "-"], check=True, capture_output=True)
-        subprocess.run(["git", "branch", "-D", branch_name], check=True, capture_output=True)
+            # Apply the benchmark patch inside the temporary worktree using git apply --index
+            subprocess.run(
+                ["git", "-C", str(worktree_path), "apply", "--index", str(patch_path.resolve())],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
-        return head_commit
+            # Commit only the benchmark patch changes
+            subprocess.run(
+                ["git", "-C", str(worktree_path), "commit", "-m", f"Apply case {case_id}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # Capture the resulting head_commit with check=True
+            result = subprocess.run(
+                ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            head_commit = result.stdout.strip()
+            return head_commit
+
+        except Exception as e:
+            exc = e
+            raise
+
+        finally:
+            cleanup_error = None
+            try:
+                subprocess.run(
+                    ["git", "-C", str(self.repository_path), "worktree", "remove", "--force", str(worktree_path)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except Exception as ce:
+                cleanup_error = ce
+
+            # Delete the temporary branch ONLY after git worktree remove --force succeeds.
+            # If worktree removal failed, retain the temporary branch rather than risk deleting a branch still checked out in a worktree.
+            if cleanup_error is None:
+                try:
+                    subprocess.run(
+                        ["git", "-C", str(self.repository_path), "branch", "-D", branch_name],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                except Exception as ce:
+                    cleanup_error = ce
+
+            if cleanup_error:
+                msg = f"Worktree or branch cleanup failed for {branch_name}: {cleanup_error}"
+                if exc:
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(msg)
+                else:
+                    raise RuntimeError(msg) from cleanup_error
 
     def prepare_case_commits(self, config: ExperimentConfig) -> dict[str, str]:
         """Prepare head commits for all cases by applying patches."""

@@ -213,7 +213,7 @@ def test_greptile_review_mocked_http(monkeypatch, review_request):
 
     with patch("requests.post", return_value=mock_resp) as mock_post:
         result = reviewer.review(review_request)
-        assert mock_post.call_args.kwargs["allow_redirects"] is False
+        assert mock_post.call_args.kwargs["allow_redirects"] is True
         assert mock_post.called
         assert result.raw_review == "Mock Greptile review finding."
 
@@ -508,5 +508,100 @@ def test_greptile_invalid_header_exception_handled(monkeypatch, review_request):
         assert synth_token not in err_msg
         assert "Greptile API error" in err_msg
         assert exc_info.value.__cause__ is None
-        assert exc_info.value.__context__ is None
+        assert exc_info.value.__suppress_context__ is True
 
+
+def test_real_reviewers_cli_mock(monkeypatch, capsys):
+    import sys
+    import runpy
+
+    monkeypatch.setattr(sys, "argv", ["real_reviewers.py", "mock"])
+    try:
+        runpy.run_module("benchmark.real_reviewers", run_name="__main__")
+    except SystemExit as e:
+        assert e.code is None or e.code == 0
+
+    output = capsys.readouterr().out
+    assert "Created reviewer: mock" in output
+    assert "Config valid: True" in output
+
+
+def test_real_reviewers_cli_greptile(monkeypatch, capsys):
+    import sys
+    import runpy
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key-123")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
+    monkeypatch.setattr(sys, "argv", ["real_reviewers.py", "greptile"])
+    try:
+        runpy.run_module("benchmark.real_reviewers", run_name="__main__")
+    except SystemExit as e:
+        assert e.code is None or e.code == 0
+
+    output = capsys.readouterr().out
+    assert "Created reviewer: greptile" in output
+    assert "Config valid: True" in output
+
+
+def test_safe_redirect_session_cross_origin_strips_credentials():
+    from benchmark.real_reviewers import SafeRedirectSession
+
+    session = SafeRedirectSession()
+
+    class MockRequest:
+        def __init__(self, url):
+            self.url = url
+
+    class MockResponse:
+        def __init__(self, url):
+            self.url = url
+            self.request = MockRequest(url)
+
+    class MockPreparedRequest:
+        def __init__(self, url, headers):
+            self.url = url
+            self.headers = headers
+
+    resp = MockResponse("https://api.greptile.com/v2/query")
+    prep = MockPreparedRequest("https://evil.com/leak", {
+        "Authorization": "Bearer secret-api-key",
+        "X-GitHub-Token": "secret-gh-token"
+    })
+
+    session.rebuild_auth(prep, resp)
+
+    assert "Authorization" not in prep.headers
+    assert "X-GitHub-Token" not in prep.headers
+
+
+def test_safe_redirect_session_same_origin_preserves_credentials():
+    from benchmark.real_reviewers import SafeRedirectSession
+
+    session = SafeRedirectSession()
+
+    class MockRequest:
+        def __init__(self, url):
+            self.url = url
+
+    class MockResponse:
+        def __init__(self, url):
+            self.url = url
+            self.request = MockRequest(url)
+
+    class MockPreparedRequest:
+        def __init__(self, url, headers):
+            self.url = url
+            self.headers = headers
+
+    resp = MockResponse("https://api.greptile.com/v2/query")
+    prep = MockPreparedRequest("https://api.greptile.com/v3/query", {
+        "Authorization": "Bearer secret-api-key",
+        "X-GitHub-Token": "secret-gh-token"
+    })
+
+    session.rebuild_auth(prep, resp)
+
+    assert prep.headers["Authorization"] == "Bearer secret-api-key"
+    assert prep.headers["X-GitHub-Token"] == "secret-gh-token"

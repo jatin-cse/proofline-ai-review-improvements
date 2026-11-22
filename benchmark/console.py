@@ -163,27 +163,31 @@ def main(argv=None):
             print(f"Registered attempt: {attempt_id}")
 
         elif args.command == "run-review":
-            if args.reviewer == "mock":
-                reviewer = MockReviewer()
-            else:
-                reviewer = create_reviewer_from_env(args.reviewer)
+            try:
+                if args.reviewer == "mock":
+                    reviewer = MockReviewer()
+                else:
+                    reviewer = create_reviewer_from_env(args.reviewer)
 
-            request = ReviewRequest(
-                case_id=args.case_id,
-                repository_path=args.repository_path,
-                base_commit=args.base_commit,
-                head_commit=args.head_commit,
-                context_condition=args.context,
-            )
+                request = ReviewRequest(
+                    case_id=args.case_id,
+                    repository_path=args.repository_path,
+                    base_commit=args.base_commit,
+                    head_commit=args.head_commit,
+                    context_condition=args.context,
+                )
 
-            attempt_id = run_review(
-                connection=db,
-                reviewer=reviewer,
-                run_id=args.run_id,
-                request=request,
-                idempotency_key=args.key,
-                trigger_type=args.trigger,
-            )
+                attempt_id = run_review(
+                    connection=db,
+                    reviewer=reviewer,
+                    run_id=args.run_id,
+                    request=request,
+                    idempotency_key=args.key,
+                    trigger_type=args.trigger,
+                )
+            except (ValueError, RuntimeError) as e:
+                print(f"Error: {e}", file=sys.stderr)
+                return 1
 
             attempt = get_attempt(db, attempt_id)
 

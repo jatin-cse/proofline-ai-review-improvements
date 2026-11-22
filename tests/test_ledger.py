@@ -383,3 +383,36 @@ def test_idempotency_identical_parameters_returns_existing_id(db):
         idempotency_key="shared-key",
     )
     assert id1 == id2
+
+
+def test_repeating_terminal_status_preserves_finished_at_and_error(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    update_attempt_status(db, attempt_id, "running")
+    update_attempt_status(
+        db, attempt_id, "failed", error_message="Fatal error occurred."
+    )
+
+    attempt1 = get_attempt(db, attempt_id)
+    original_finished_at = attempt1["finished_at"]
+    assert original_finished_at is not None
+    assert attempt1["error_message"] == "Fatal error occurred."
+
+    # Repeat same terminal status "failed" omitting error_message (None)
+    update_attempt_status(db, attempt_id, "failed")
+
+    attempt2 = get_attempt(db, attempt_id)
+    assert attempt2["finished_at"] == original_finished_at
+    assert attempt2["error_message"] == "Fatal error occurred."
+
+
+def test_changing_terminal_status_to_another_is_rejected(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    update_attempt_status(db, attempt_id, "running")
+    update_attempt_status(db, attempt_id, "completed", raw_review="LGTM")
+
+    with pytest.raises(ValueError):
+        update_attempt_status(db, attempt_id, "failed")

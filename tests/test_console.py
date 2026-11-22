@@ -290,18 +290,51 @@ def test_cli_run_review_greptile_missing_config(tmp_path, capsys, monkeypatch):
     match = re.search(r"Created benchmark run:\s*(\d+)", output)
     run_id = int(match.group(1))
 
-    with pytest.raises(ValueError, match="GREPTILE_API_KEY"):
-        main([
-            "--db", str(database_path),
-            "run-review",
-            "--run-id", str(run_id),
-            "--reviewer", "greptile",
-            "--case-id", "01",
-            "--repository-path", ".",
-            "--base-commit", "abc123",
-            "--head-commit", "def456",
-            "--key", "greptile-missing-001",
-        ])
+    result = main([
+        "--db", str(database_path),
+        "run-review",
+        "--run-id", str(run_id),
+        "--reviewer", "greptile",
+        "--case-id", "01",
+        "--repository-path", ".",
+        "--base-commit", "abc123",
+        "--head-commit", "def456",
+        "--key", "greptile-missing-001",
+    ])
+    assert result == 1
+    captured = capsys.readouterr()
+    assert "GREPTILE_API_KEY" in captured.err
+
+
+def test_cli_run_review_coderabbit_missing_config(tmp_path, capsys, monkeypatch):
+    database_path = tmp_path / "cli-coderabbit-missing-config.sqlite3"
+
+    monkeypatch.delenv("CODERABBIT_API_KEY", raising=False)
+
+    main([
+        "--db", str(database_path),
+        "create-run",
+        "--name", "CodeRabbit Missing Config Test",
+    ])
+    output = capsys.readouterr().out
+    import re
+    match = re.search(r"Created benchmark run:\s*(\d+)", output)
+    run_id = int(match.group(1))
+
+    result = main([
+        "--db", str(database_path),
+        "run-review",
+        "--run-id", str(run_id),
+        "--reviewer", "coderabbit",
+        "--case-id", "01",
+        "--repository-path", ".",
+        "--base-commit", "abc123",
+        "--head-commit", "def456",
+        "--key", "coderabbit-missing-001",
+    ])
+    assert result == 1
+    captured = capsys.readouterr()
+    assert "CODERABBIT_API_KEY" in captured.err
 
 
 def test_cli_grading_export_and_decisions(tmp_path, capsys):
