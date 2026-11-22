@@ -83,7 +83,14 @@ class ExperimentRunner:
 
     def load_case(self, case_id: str) -> CaseInfo:
         """Load case information from the cases directory."""
-        case_dir = self.CASE_DIR / case_id
+        if not isinstance(case_id, str) or not case_id.strip():
+            raise ValueError("Case ID cannot be empty.")
+        clean_case_id = case_id.strip()
+        case_dir = (self.CASE_DIR / clean_case_id).resolve()
+        base_dir = self.CASE_DIR.resolve()
+        if not case_dir.is_relative_to(base_dir):
+            raise ValueError(f"Invalid case ID (path traversal detected): {case_id}")
+
         if not case_dir.exists():
             raise ValueError(f"Case {case_id} not found at {case_dir}")
 
@@ -321,7 +328,9 @@ class ExperimentRunner:
             case_info = self.load_case(case_id)
             head_commit = head_commits.get(case_id, "")
 
-            idempotency_key = f"{config.provider}-{case_id}-{config.run_name}"
+            base_c = config.base_commit or self.get_base_commit()
+            head_c = head_commit or ""
+            idempotency_key = f"{config.provider}-{case_id}-{config.run_name}-{base_c[:7]}-{head_c[:7]}"
 
             self.run_case(
                 reviewer=reviewer,

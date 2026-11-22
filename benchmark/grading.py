@@ -1,6 +1,8 @@
 """Grading system for evaluating reviewer findings against expected results."""
 
 import json
+import tempfile
+import errno
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -322,10 +324,40 @@ def create_answer_key_template(output_path: str | Path, force: bool = False):
         ],
     }
 
-    with open(output_path, 'w') as f:
-        json.dump(template, f, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix="answer-key-tmp-")
+    tmp_path_obj = Path(tmp_path)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(template, f, indent=2)
 
-    print(f"Created answer key template at {output_path}")
+        if force:
+            os.replace(tmp_path, path)
+        else:
+            try:
+                os.link(tmp_path, path)
+            except (FileExistsError, OSError) as e:
+                if (
+                    isinstance(e, FileExistsError)
+                    or getattr(e, "errno", None) == errno.EEXIST
+                    or (hasattr(e, "winerror") and e.winerror in (183, 80))
+                    or path.exists()
+                ):
+                    raise FileExistsError(
+                        f"Answer key file already exists at {path}. Use force=True to overwrite."
+                    )
+                raise
+    finally:
+        try:
+            if tmp_path_obj.exists():
+                tmp_path_obj.unlink()
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    print(f"Created answer key template at {path}")
 
 
 def extract_findings_from_attempt(attempt: dict | Any) -> list[ReviewerFinding]:

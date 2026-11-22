@@ -558,6 +558,39 @@ def test_expired_lease_recovery_vs_active_preservation(db):
     assert get_attempt(db, a2)["status"] == "running"
 
 
+def test_claim_interrupted_attempt_clears_stale_outputs(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    claim_res = claim_attempt(db, attempt_id, "worker-1")
+    update_attempt_status(
+        db,
+        attempt_id,
+        "interrupted",
+        raw_review="Stale review text",
+        external_review_url="https://example.com/stale",
+        worker_id="worker-1",
+        lease_generation=claim_res[1],
+    )
+
+    attempt_before = get_attempt(db, attempt_id)
+    assert attempt_before["status"] == "interrupted"
+    assert attempt_before["raw_review"] == "Stale review text"
+    assert attempt_before["external_review_url"] == "https://example.com/stale"
+    assert attempt_before["finished_at"] is not None
+
+    # Reclaim interrupted attempt
+    claim_res2 = claim_attempt(db, attempt_id, "worker-2")
+    assert claim_res2 is not None
+
+    attempt_after = get_attempt(db, attempt_id)
+    assert attempt_after["status"] == "running"
+    assert attempt_after["worker_id"] == "worker-2"
+    assert attempt_after["raw_review"] is None
+    assert attempt_after["external_review_url"] is None
+    assert attempt_after["finished_at"] is None
+
+
 def test_null_worker_id_recovery_behavior(db):
     """Test item 10: Correct recovery behavior for running attempts with NULL worker_id or expired lease."""
     run_id = create_test_run(db)

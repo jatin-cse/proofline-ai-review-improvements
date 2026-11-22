@@ -214,7 +214,10 @@ def claim_attempt(connection, attempt_id, worker_id, lease_duration_seconds=300)
                 worker_id = ?,
                 lease_generation = lease_generation + 1,
                 lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' seconds'),
-                started_at = COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                started_at = COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                finished_at = NULL,
+                raw_review = NULL,
+                external_review_url = NULL
             WHERE id = ?
               AND status IN ('queued', 'interrupted')
             """,
@@ -346,6 +349,8 @@ def update_attempt_status(
                     started_at = COALESCE(started_at,
                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                     finished_at = NULL,
+                    raw_review = NULL,
+                    external_review_url = NULL,
                     error_message = COALESCE(?, error_message)
                 WHERE id = ?
                 """,

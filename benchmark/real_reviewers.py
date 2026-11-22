@@ -35,8 +35,20 @@ class SafeRedirectSession(requests.Session):
 
     def __init__(self, initial_origin: str = None, allowed_redirect_origins: set[str] = None, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.initial_origin = urlparse(initial_origin).netloc.lower() if initial_origin else None
-        self.allowed_redirect_origins = allowed_redirect_origins or set()
+        parsed_init = urlparse(initial_origin) if initial_origin else None
+        self.initial_origin = parsed_init.hostname.lower() if parsed_init and parsed_init.hostname else None
+
+        normalized_allowed = set()
+        if allowed_redirect_origins:
+            for origin in allowed_redirect_origins:
+                if "://" in origin:
+                    p = urlparse(origin)
+                    if p.hostname:
+                        normalized_allowed.add(p.hostname.lower())
+                else:
+                    host = origin.split(":")[0].lower()
+                    normalized_allowed.add(host)
+        self.allowed_redirect_origins = normalized_allowed
         self.max_redirects = 5 # Prevent infinite redirect loops
 
         if self.initial_origin and self.initial_origin not in self.allowed_redirect_origins:
@@ -476,6 +488,9 @@ class GreptileReviewer(BaseRealReviewer):
             "sessionId": f"benchmark-{request.case_id}",
             "stream": False,
         }
+
+        if self.config.model:
+            payload["model"] = self.config.model
 
         return endpoint, headers, payload
 

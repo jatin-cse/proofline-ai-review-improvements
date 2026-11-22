@@ -332,6 +332,61 @@ def test_case_grading_result_all_counts(answer_key_path):
     assert result.total_reviewer_findings == 4
 
 
+def test_create_answer_key_template_existing_without_force(tmp_path):
+    dest = tmp_path / "answer_key.json"
+    dest.write_text("original content")
+    with pytest.raises(FileExistsError):
+        create_answer_key_template(dest, force=False)
+    assert dest.read_text() == "original content"
+
+
+def test_create_answer_key_template_missing_without_force(tmp_path):
+    dest = tmp_path / "answer_key.json"
+    create_answer_key_template(dest, force=False)
+    assert dest.exists()
+    data = json.loads(dest.read_text())
+    assert "01" in data
+
+
+def test_create_answer_key_template_concurrent_creation_race(tmp_path, monkeypatch):
+    dest = tmp_path / "answer_key.json"
+
+    original_link = os.link
+    def mock_link(src, dst):
+        with open(dst, 'w', encoding='utf-8') as f:
+            f.write("concurrent content")
+        return original_link(src, dst)
+
+    monkeypatch.setattr(os, "link", mock_link)
+
+    with pytest.raises(FileExistsError):
+        create_answer_key_template(dest, force=False)
+
+    assert dest.read_text() == "concurrent content"
+
+
+def test_create_answer_key_template_with_force(tmp_path):
+    dest = tmp_path / "answer_key.json"
+    dest.write_text("original content")
+    create_answer_key_template(dest, force=True)
+    assert dest.read_text() != "original content"
+    data = json.loads(dest.read_text())
+    assert "01" in data
+
+
+def test_create_answer_key_template_temp_cleanup(tmp_path):
+    dest = tmp_path / "answer_key.json"
+    create_answer_key_template(dest, force=False)
+    tmp_files = list(tmp_path.glob("answer-key-tmp-*"))
+    assert len(tmp_files) == 0
+
+    dest.write_text("exists")
+    with pytest.raises(FileExistsError):
+        create_answer_key_template(dest, force=False)
+    tmp_files = list(tmp_path.glob("answer-key-tmp-*"))
+    assert len(tmp_files) == 0
+
+
 def test_human_verification_workflow(answer_key_path, tmp_path):
     from benchmark.grading import export_review_file, load_human_decisions, extract_findings_from_attempt
 

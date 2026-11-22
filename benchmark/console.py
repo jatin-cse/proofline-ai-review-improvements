@@ -142,6 +142,15 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
 
+    if args.command == "create-answer-key-template":
+        from benchmark.grading import create_answer_key_template
+        try:
+            create_answer_key_template(args.output, force=args.force)
+        except FileExistsError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        return 0
+
     db = connect_database(args.db)
 
     try:
