@@ -252,5 +252,25 @@ def test_manual_import_adds_external_evidence_warning(
 
     gen.db.close()
 
+
+def test_sanitize_csv_value_formula_injection():
+    from benchmark.reporting import _sanitize_csv_value
+    assert _sanitize_csv_value("=SUM(1,2)") == "'=SUM(1,2)"
+    assert _sanitize_csv_value("+123") == "'+123"
+    assert _sanitize_csv_value("-123") == "'-123"
+    assert _sanitize_csv_value("@SUM") == "'@SUM"
+    assert _sanitize_csv_value("\t=cmd") == "'\t=cmd"
+    assert _sanitize_csv_value("\r-cmd") == "'\r-cmd"
+    # Leading whitespace tests
+    assert _sanitize_csv_value("   =cmd") == "'   =cmd"
+    assert _sanitize_csv_value("\t +cmd") == "'\t +cmd"
+    assert _sanitize_csv_value("  -cmd") == "'  -cmd"
+    assert _sanitize_csv_value("   @cmd") == "'   @cmd"
+    # Safe values
+    assert _sanitize_csv_value("normal text") == "normal text"
+    assert _sanitize_csv_value(123) == "123"
+    assert _sanitize_csv_value(None) == ""
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

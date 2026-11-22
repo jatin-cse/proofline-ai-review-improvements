@@ -211,7 +211,7 @@ def test_greptile_review_mocked_http(monkeypatch, review_request):
     }
     mock_resp.raise_for_status = MagicMock()
 
-    with patch("requests.post", return_value=mock_resp) as mock_post:
+    with patch("requests.Session.post", return_value=mock_resp) as mock_post:
         result = reviewer.review(review_request)
         assert mock_post.call_args.kwargs["allow_redirects"] is True
         assert mock_post.called
@@ -285,7 +285,7 @@ def test_greptile_quota_limit_429(monkeypatch, review_request):
     mock_resp.status_code = 429
     mock_resp.text = "Rate limit reached for secret-bearer-token-xyz"
 
-    with patch("requests.post", return_value=mock_resp) as mock_post:
+    with patch("requests.Session.post", return_value=mock_resp) as mock_post:
         with pytest.raises(QuotaExceededError):
             reviewer.review(review_request)
         # Should not retry 429
@@ -310,7 +310,7 @@ def test_greptile_transient_retry_success(monkeypatch, review_request):
     success_resp.json.return_value = {"message": "Success after retry"}
     success_resp.raise_for_status = MagicMock()
 
-    with patch("requests.post", side_effect=[fail_resp, success_resp]) as mock_post, \
+    with patch("requests.Session.post", side_effect=[fail_resp, success_resp]) as mock_post, \
          patch("time.sleep") as mock_sleep:
         result = reviewer.review(review_request)
         assert mock_post.call_count == 2
@@ -331,7 +331,7 @@ def test_greptile_malformed_json_response(monkeypatch, review_request):
     mock_resp.status_code = 200
     mock_resp.json.side_effect = ValueError("Invalid JSON")
 
-    with patch("requests.post", return_value=mock_resp):
+    with patch("requests.Session.post", return_value=mock_resp):
         with pytest.raises(RuntimeError, match="malformed JSON"):
             reviewer.review(review_request)
 
@@ -354,7 +354,7 @@ def test_greptile_secret_sanitization_in_errors(monkeypatch, review_request):
     # Simulate connection error whose exception string might echo headers/request
     req_exc = requests.exceptions.ConnectionError(f"Failed to connect using Bearer {secret_key} and token {github_token}")
 
-    with patch("requests.post", side_effect=req_exc):
+    with patch("requests.Session.post", side_effect=req_exc):
         with pytest.raises(RuntimeError) as exc_info:
             reviewer.review(review_request)
 
@@ -377,7 +377,7 @@ def test_greptile_response_validation_non_dict(monkeypatch, review_request):
     mock_resp.status_code = 200
     mock_resp.json.return_value = ["not", "a", "dictionary"]
 
-    with patch("requests.post", return_value=mock_resp):
+    with patch("requests.Session.post", return_value=mock_resp):
         with pytest.raises(RuntimeError, match="non-dictionary JSON"):
             reviewer.review(review_request)
 
@@ -395,7 +395,7 @@ def test_greptile_response_validation_empty_message(monkeypatch, review_request)
     mock_resp.status_code = 200
     mock_resp.json.return_value = {"message": "   "}
 
-    with patch("requests.post", return_value=mock_resp):
+    with patch("requests.Session.post", return_value=mock_resp):
         with pytest.raises(RuntimeError, match="missing, empty, or invalid 'message'"):
             reviewer.review(review_request)
 
@@ -500,7 +500,7 @@ def test_greptile_invalid_header_exception_handled(monkeypatch, review_request):
     config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
     reviewer = GreptileReviewer(config)
 
-    with patch("requests.post", side_effect=requests.exceptions.InvalidHeader(f"Invalid header X-GitHub-Token: {synth_token}")):
+    with patch("requests.Session.post", side_effect=requests.exceptions.InvalidHeader(f"Invalid header X-GitHub-Token: {synth_token}")):
         with pytest.raises(RuntimeError) as exc_info:
             reviewer.review(review_request)
 
@@ -533,7 +533,7 @@ def test_greptile_exception_context_and_credentials_isolation(monkeypatch, revie
     )
     http_err.response = mock_resp
 
-    with patch("requests.post", side_effect=http_err) as mock_post:
+    with patch("requests.Session.post", side_effect=http_err) as mock_post:
         with pytest.raises(RuntimeError) as exc_info:
             reviewer.review(review_request)
 
@@ -548,7 +548,7 @@ def test_greptile_exception_context_and_credentials_isolation(monkeypatch, revie
     # 2. Test HTTP 429 quota error context
     mock_resp_429 = MagicMock()
     mock_resp_429.status_code = 429
-    with patch("requests.post", return_value=mock_resp_429):
+    with patch("requests.Session.post", return_value=mock_resp_429):
         with pytest.raises(QuotaExceededError) as exc_info_429:
             reviewer.review(review_request)
         assert exc_info_429.value.__context__ is None
@@ -558,7 +558,7 @@ def test_greptile_exception_context_and_credentials_isolation(monkeypatch, revie
     mock_resp_json = MagicMock()
     mock_resp_json.status_code = 200
     mock_resp_json.json.side_effect = ValueError(f"Expecting value with token {secret_key}")
-    with patch("requests.post", return_value=mock_resp_json):
+    with patch("requests.Session.post", return_value=mock_resp_json):
         with pytest.raises(RuntimeError) as exc_info_json:
             reviewer.review(review_request)
         json_err_str = str(exc_info_json.value)
@@ -603,8 +603,9 @@ def test_real_reviewers_cli_greptile(monkeypatch, capsys):
 
 def test_safe_redirect_session_cross_origin_strips_credentials():
     from benchmark.real_reviewers import SafeRedirectSession
+    import requests
 
-    session = SafeRedirectSession()
+    session = SafeRedirectSession(allowed_redirect_origins={"api.greptile.com"})
 
     class MockRequest:
         def __init__(self, url):
@@ -626,7 +627,8 @@ def test_safe_redirect_session_cross_origin_strips_credentials():
         "X-GitHub-Token": "secret-gh-token"
     })
 
-    session.rebuild_auth(prep, resp)
+    with pytest.raises(requests.exceptions.HTTPError):
+        session.rebuild_auth(prep, resp)
 
     assert "Authorization" not in prep.headers
     assert "X-GitHub-Token" not in prep.headers
@@ -635,7 +637,7 @@ def test_safe_redirect_session_cross_origin_strips_credentials():
 def test_safe_redirect_session_same_origin_preserves_credentials():
     from benchmark.real_reviewers import SafeRedirectSession
 
-    session = SafeRedirectSession()
+    session = SafeRedirectSession(allowed_redirect_origins={"api.greptile.com"})
 
     class MockRequest:
         def __init__(self, url):
@@ -829,7 +831,7 @@ def test_greptile_rejected_url_never_invokes_post(monkeypatch, review_request):
 
     config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://evil.com/v2")
 
-    with patch("requests.post") as mock_post:
+    with patch("requests.Session.post") as mock_post:
         with pytest.raises(ValueError):
             reviewer = GreptileReviewer(config)
             reviewer.review(review_request)
@@ -855,6 +857,77 @@ def test_reviewer_config_rejects_mixed_case_and_lowercase_auth_override(auth_hea
             api_key_env="GREPTILE_API_KEY",
             extra_headers={auth_header: "forged-token"},
         )
+
+
+def test_safe_redirect_session_actual_redirect_untrusted():
+    from benchmark.real_reviewers import SafeRedirectSession
+    import requests
+    from requests.adapters import BaseAdapter
+    from requests import Response
+    from unittest.mock import MagicMock
+
+    class RedirectAdapter(BaseAdapter):
+        def send(self, request, **kwargs):
+            resp = Response()
+            resp.status_code = 302
+            resp.url = request.url
+            resp.request = request
+            resp.headers['Location'] = 'https://evil.com/leak'
+            resp.raw = MagicMock()
+            return resp
+
+        def close(self):
+            pass
+
+    session = SafeRedirectSession(
+        initial_origin="https://api.greptile.com/v2/query",
+        allowed_redirect_origins={"api.greptile.com"}
+    )
+    session.mount("https://", RedirectAdapter())
+
+    with pytest.raises(requests.exceptions.HTTPError, match="Redirect to untrusted origin"):
+        session.post("https://api.greptile.com/v2/query", json={})
+
+
+def test_safe_redirect_session_actual_cross_origin_credential_stripping():
+    from benchmark.real_reviewers import SafeRedirectSession
+    import requests
+    from requests.adapters import BaseAdapter
+    from requests import Response
+    from unittest.mock import MagicMock
+
+    class InspectAdapter(BaseAdapter):
+        def __init__(self):
+            super().__init__()
+            self.requests = []
+        def send(self, request, **kwargs):
+            self.requests.append(request)
+            resp = Response()
+            resp.status_code = 302 if len(self.requests) == 1 else 200
+            resp.url = request.url
+            resp.request = request
+            if len(self.requests) == 1:
+                resp.headers['Location'] = 'https://other.greptile.com/v2/query'
+            else:
+                resp._content = b'{"message": "ok"}'
+            resp.raw = MagicMock()
+            return resp
+        def close(self):
+            pass
+
+    session2 = SafeRedirectSession(
+        initial_origin="https://api.greptile.com/v2/query",
+        allowed_redirect_origins={"api.greptile.com", "other.greptile.com"}
+    )
+    adapter2 = InspectAdapter()
+    session2.mount("https://", adapter2)
+
+    session2.post("https://api.greptile.com/v2/query", json={}, headers={"Authorization": "Bearer tok", "X-GitHub-Token": "gh"})
+
+    assert len(adapter2.requests) == 2
+    assert "Authorization" in adapter2.requests[0].headers
+    assert "Authorization" not in adapter2.requests[1].headers
+    assert "X-GitHub-Token" not in adapter2.requests[1].headers
 
 
 def test_greptile_base_url_rejects_unexpected_path(monkeypatch):
@@ -887,7 +960,7 @@ def test_greptile_rejected_url_never_reaches_session_post(monkeypatch, review_re
 
     config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY", base_url="https://api.greptile.com/attacker-controlled-path")
 
-    with patch("requests.post") as mock_post:
+    with patch("requests.Session.post") as mock_post:
         with pytest.raises(ValueError):
             reviewer = GreptileReviewer(config)
             reviewer.review(review_request)

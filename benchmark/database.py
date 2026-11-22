@@ -220,7 +220,9 @@ def initialize_database(connection):
 
             fk_list = connection.execute("PRAGMA foreign_key_list(benchmark_attempts)").fetchall()
             has_run_fk = any(fk["table"] == "benchmark_runs" for fk in fk_list)
-            if not has_run_fk:
+            has_parent_fk = any(fk["table"] == "benchmark_attempts" for fk in fk_list)
+
+            if not has_run_fk or not has_parent_fk:
                 orphans = connection.execute(
                     "SELECT COUNT(*) FROM benchmark_attempts WHERE run_id NOT IN (SELECT id FROM benchmark_runs)"
                 ).fetchone()[0]

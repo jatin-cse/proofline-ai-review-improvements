@@ -48,6 +48,17 @@ class ExperimentReport:
     attempts: list[dict] = field(default_factory=list)
 
 
+def _sanitize_csv_value(value: Any) -> str:
+    """Sanitize values to prevent CSV formula injection (e.g. =, +, -, @, \t, \r, leading whitespace)."""
+    if value is None:
+        return ""
+    str_val = str(value)
+    stripped = str_val.lstrip()
+    if stripped and stripped[0] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + str_val
+    return str_val
+
+
 class ReportGenerator:
     """Generate professional reports from benchmark data."""
 
@@ -475,17 +486,30 @@ class ReportGenerator:
                 for gf in result.graded_findings:
                     rf = gf.reviewer_finding
                     writer.writerow([
-                        result.case_id, result.provider, result.attempt_id,
-                        rf.title, rf.description, rf.severity, gf.grade.value,
-                        gf.matched_expected_id or "", gf.rationale, gf.grader,
+                        _sanitize_csv_value(result.case_id),
+                        _sanitize_csv_value(result.provider),
+                        _sanitize_csv_value(result.attempt_id),
+                        _sanitize_csv_value(rf.title),
+                        _sanitize_csv_value(rf.description),
+                        _sanitize_csv_value(rf.severity),
+                        _sanitize_csv_value(gf.grade.value),
+                        _sanitize_csv_value(gf.matched_expected_id or ""),
+                        _sanitize_csv_value(gf.rationale),
+                        _sanitize_csv_value(gf.grader),
                     ])
 
                 for ef in result.missed_expected:
                     writer.writerow([
-                        result.case_id, result.provider, result.attempt_id,
-                        ef.title, ef.description, ef.severity,
-                        FindingGrade.MISSED.value, ef.finding_id,
-                        "Expected finding not reported by reviewer", "system",
+                        _sanitize_csv_value(result.case_id),
+                        _sanitize_csv_value(result.provider),
+                        _sanitize_csv_value(result.attempt_id),
+                        _sanitize_csv_value(ef.title),
+                        _sanitize_csv_value(ef.description),
+                        _sanitize_csv_value(ef.severity),
+                        _sanitize_csv_value(FindingGrade.MISSED.value),
+                        _sanitize_csv_value(ef.finding_id),
+                        _sanitize_csv_value("Expected finding not reported by reviewer"),
+                        _sanitize_csv_value("system"),
                     ])
 
         print(f"Exported grading CSV to {output_path}")

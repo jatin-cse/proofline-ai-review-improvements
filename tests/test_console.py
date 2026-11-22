@@ -207,7 +207,7 @@ def test_cli_run_review_greptile_success(tmp_path, capsys, monkeypatch):
     }
     mock_resp.raise_for_status = MagicMock()
 
-    with patch("requests.post", return_value=mock_resp) as mock_post:
+    with patch("requests.Session.post", return_value=mock_resp) as mock_post:
         result = main([
             "--db", str(database_path),
             "run-review",
@@ -254,7 +254,7 @@ def test_cli_run_review_greptile_quota_limited(tmp_path, capsys, monkeypatch):
         "requests"
     ).exceptions.HTTPError("429 Too Many Requests", response=mock_resp)
 
-    with patch("requests.post", return_value=mock_resp):
+    with patch("requests.Session.post", return_value=mock_resp):
         result = main([
             "--db", str(database_path),
             "run-review",

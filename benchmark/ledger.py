@@ -196,14 +196,14 @@ def get_attempt(connection, attempt_id):
 
 
 def claim_attempt(connection, attempt_id, worker_id, lease_duration_seconds=300):
-    """Atomically claim a queued attempt for a worker and return (attempt_id, lease_generation) or None."""
+    """Atomically claim a queued or interrupted attempt for a worker and return (attempt_id, lease_generation) or None."""
     connection.execute("BEGIN IMMEDIATE")
     try:
         attempt = connection.execute(
             "SELECT status FROM benchmark_attempts WHERE id = ?",
             (attempt_id,),
         ).fetchone()
-        if attempt is None or attempt["status"] != "queued":
+        if attempt is None or attempt["status"] not in ("queued", "interrupted"):
             connection.commit()
             return None
 
@@ -216,7 +216,7 @@ def claim_attempt(connection, attempt_id, worker_id, lease_duration_seconds=300)
                 lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' seconds'),
                 started_at = COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             WHERE id = ?
-              AND status = 'queued'
+              AND status IN ('queued', 'interrupted')
             """,
             (worker_id, lease_duration_seconds, attempt_id),
         )
@@ -299,12 +299,21 @@ def update_attempt_status(
                     raise ValueError("Administrative override requires a nonempty reason.")
                 audit_prefix = f"[ADMIN OVERRIDE: {reason.strip()}] "
                 error_message = audit_prefix + (error_message or "")
-            else:
+            else: # Not override
                 if worker_id is None or lease_generation is None:
                     raise ValueError(
                         "Unauthorized status update: valid worker_id and lease_generation "
                         "are required for worker-owned transitions unless an explicit administrative override is provided."
                     )
+
+                # If the attempt is currently unowned (worker_id is None) and a transition
+                # to 'running' is requested without override, it's an unauthorized claim.
+                # Unowned attempts (like 'interrupted') must be claimed via claim_attempt for running status.
+                if attempt["worker_id"] is None and new_status == "running":
+                    connection.rollback()
+                    return False
+
+                # For transitions of already owned attempts, worker_id and lease_generation must match.
                 if attempt["worker_id"] is not None and attempt["worker_id"] != worker_id:
                     connection.rollback()
                     return False
@@ -336,13 +345,15 @@ def update_attempt_status(
                     lease_expires_at = COALESCE(?, lease_expires_at),
                     started_at = COALESCE(started_at,
                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                    finished_at = NULL
+                    finished_at = NULL,
+                    error_message = COALESCE(?, error_message)
                 WHERE id = ?
                 """,
                 (
                     new_status,
                     worker_id if (worker_id is not None and not override) else None,
                     connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+300 seconds')").fetchone()[0] if (worker_id is not None and not override) else None,
+                    error_message, # Pass the error_message here
                     attempt_id,
                 ),
             )
@@ -359,7 +370,9 @@ def update_attempt_status(
                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                     raw_review = COALESCE(raw_review, ?),
                     error_message = COALESCE(?, error_message),
-                    external_review_url = COALESCE(?, external_review_url)
+                    external_review_url = COALESCE(?, external_review_url),
+                    worker_id = NULL,
+                    lease_expires_at = NULL
                 WHERE id = ?
                 """,
                 (

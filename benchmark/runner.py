@@ -114,6 +114,7 @@ def run_review(
         base_commit=base_commit,
         head_commit=head_commit,
         trigger_type=trigger_type,
+        model=reviewer.config.model if hasattr(reviewer, 'config') else None,
     )
 
     attempt = connection.execute(
@@ -121,8 +122,8 @@ def run_review(
         (attempt_id,),
     ).fetchone()
 
-    # Do not execute an attempt that was already recorded or is not queued.
-    if attempt["status"] != "queued":
+    # Do not execute an attempt that was already recorded or is not queued or interrupted.
+    if attempt["status"] not in ("queued", "interrupted"):
         return attempt_id
 
     worker_id = f"worker-{uuid.uuid4()}"

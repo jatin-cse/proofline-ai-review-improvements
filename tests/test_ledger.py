@@ -583,6 +583,26 @@ def test_stale_worker_cannot_persist_results_or_update_status(db):
     assert get_attempt(db, attempt_id)["raw_review"] is None
 
 
+def test_update_attempt_status_rejects_expired_lease(db):
+    """Verify expired lease cannot authorize any worker-owned status transition."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+    _, gen = claim_attempt(db, attempt_id, "worker-1")
+
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?", (attempt_id,))
+    db.commit()
+
+    updated = update_attempt_status(
+        db,
+        attempt_id,
+        "completed",
+        raw_review="Should fail",
+        worker_id="worker-1",
+        lease_generation=gen,
+    )
+    assert updated is False
+
+
 def test_recovery_versus_renewal_race(db):
     """Test item 13: Recovery-versus-renewal transaction atomicity race."""
     run_id = create_test_run(db)
@@ -751,15 +771,26 @@ def test_interrupted_to_running_transition_requires_ownership(db):
     c = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
     update_attempt_status(db, attempt_id, "interrupted", worker_id="worker-1", lease_generation=c[1])
 
-    success = update_attempt_status(
-        db, attempt_id, "running", worker_id="wrong-worker", lease_generation=c[1]
+    # worker-1 can successfully transition from interrupted to running via claim_attempt
+    claim_result = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
+    assert claim_result is not None
+    _, gen_1 = claim_result
+
+    success_wrong = update_attempt_status(
+        db, attempt_id, "running", worker_id="wrong-worker", lease_generation=gen_1
     )
-    assert success is False
+    assert success_wrong is False
 
     success_correct = update_attempt_status(
-        db, attempt_id, "running", worker_id="worker-1", lease_generation=c[1]
+        db, attempt_id, "running", worker_id="worker-1", lease_generation=gen_1
     )
     assert success_correct is True
+
+    # Verify attempt is now owned by worker-1 with fresh lease generation
+    att = get_attempt(db, attempt_id)
+    assert att["worker_id"] == "worker-1"
+    assert att["status"] == "running"
+    assert att["lease_generation"] == gen_1
 
 
 def test_admin_override_requires_nonempty_reason(db):
@@ -804,8 +835,22 @@ def test_recovered_interrupted_attempt_authorization(db):
     assert res is False
 
     # 3. Correct worker_id and lease_generation succeeds
-    res = update_attempt_status(db, attempt_id, "running", worker_id="worker-1", lease_generation=new_gen)
-    assert res is True
+    # NOTE: For an interrupted attempt with worker_id=None, update_attempt_status(..., worker_id="worker-1", ...)
+    # will fail because the code requires claim_attempt first if it's unowned.
+    # However, if we want to test that it REQUIRES claim_attempt, we should verify that update_attempt_status
+    # with worker_id="worker-1" returns False when worker_id is currently None.
+
+    res_unowned_update = update_attempt_status(db, attempt_id, "running", worker_id="worker-1", lease_generation=new_gen)
+    assert res_unowned_update is False
+
+    # To actually get it running, we must claim it first
+    claim_res = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
+    assert claim_res is not None
+    _, claimed_gen = claim_res
+    assert claimed_gen == new_gen + 1
+
+    res_claimed_update = update_attempt_status(db, attempt_id, "running", worker_id="worker-1", lease_generation=claimed_gen)
+    assert res_claimed_update is True
     assert get_attempt(db, attempt_id)["status"] == "running"
 
     # Re-interrupt for override test

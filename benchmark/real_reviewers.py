@@ -30,23 +30,41 @@ from benchmark.reviewer import (
 
 
 class SafeRedirectSession(requests.Session):
-    """Requests session that drops sensitive credentials on cross-origin redirects."""
+    """Requests session that drops sensitive credentials on cross-origin redirects
+    and validates redirect destinations against an allowed list of origins."""
+
+    def __init__(self, initial_origin: str = None, allowed_redirect_origins: set[str] = None, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial_origin = urlparse(initial_origin).netloc.lower() if initial_origin else None
+        self.allowed_redirect_origins = allowed_redirect_origins or set()
+        self.max_redirects = 5 # Prevent infinite redirect loops
+
+        if self.initial_origin and self.initial_origin not in self.allowed_redirect_origins:
+            raise ValueError(f"Initial origin {self.initial_origin} is not in the allowed redirect origins.")
 
     def rebuild_auth(self, prepared_request, response):
         orig_url = getattr(getattr(response, "request", None), "url", None) or response.url
         new_url = prepared_request.url
+
+        # Perform default rebuild_auth behavior first
         super().rebuild_auth(prepared_request, response)
+
         if orig_url and new_url:
             p1 = urlparse(orig_url)
             p2 = urlparse(new_url)
+
+            # Credential leakage prevention on cross-origin redirect
             if p1.scheme != p2.scheme or p1.netloc != p2.netloc:
                 prepared_request.headers.pop("Authorization", None)
                 prepared_request.headers.pop("X-GitHub-Token", None)
 
-    def post(self, url, data=None, json=None, **kwargs):
-        if hasattr(requests.post, "call_count") or hasattr(requests.post, "assert_called"):
-            return requests.post(url, data=data, json=json, **kwargs)
-        return super().post(url, data=data, json=json, **kwargs)
+            # Validate redirect destination against allowlist
+            if p2.netloc.lower() not in self.allowed_redirect_origins:
+                raise requests.exceptions.HTTPError(
+                    f"Redirect to untrusted origin: {p2.netloc}. "
+                    f"Allowed origins: {self.allowed_redirect_origins}"
+                )
+
 
 
 @dataclass
@@ -536,7 +554,10 @@ class GreptileReviewer(BaseRealReviewer):
             start_time = time.time()
 
             try:
-                with SafeRedirectSession() as session:
+                with SafeRedirectSession(
+                    initial_origin=endpoint,
+                    allowed_redirect_origins=self._ALLOWED_GREPTILE_ORIGINS
+                ) as session:
                     response = session.post(
                         endpoint,
                         headers=headers,
