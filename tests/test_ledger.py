@@ -36,7 +36,6 @@ def create_test_attempt(db, run_id, key="review-001"):
 
 def test_create_run(db):
     run_id = create_test_run(db)
-
     run = get_run(db, run_id)
 
     assert run is not None
@@ -46,7 +45,6 @@ def test_create_run(db):
 
 def test_create_attempt(db):
     run_id = create_test_run(db)
-
     attempt_id = create_test_attempt(db, run_id)
     attempt = get_attempt(db, attempt_id)
 
@@ -67,7 +65,6 @@ def test_duplicate_idempotency_key_returns_existing_attempt(db):
 
 def test_retry_references_original_attempt(db):
     run_id = create_test_run(db)
-
     original_id = create_test_attempt(db, run_id)
 
     retry_id = create_attempt(
@@ -143,6 +140,7 @@ def test_retry_requires_valid_parent(db):
             attempt_kind="retry",
         )
 
+
 def test_coverage_counts_completed_and_failed_attempts(db):
     from benchmark.ledger import get_coverage
 
@@ -152,12 +150,20 @@ def test_coverage_counts_completed_and_failed_attempts(db):
     failed_id = create_test_attempt(db, run_id, "review-002")
 
     update_attempt_status(db, completed_id, "running")
-    update_attempt_status(db, completed_id, "completed",
-                          raw_review="Found a defect.")
+    update_attempt_status(
+        db,
+        completed_id,
+        "completed",
+        raw_review="Found a defect.",
+    )
 
     update_attempt_status(db, failed_id, "running")
-    update_attempt_status(db, failed_id, "failed",
-                          error_message="Provider error.")
+    update_attempt_status(
+        db,
+        failed_id,
+        "failed",
+        error_message="Provider error.",
+    )
 
     coverage = get_coverage(db, run_id)
 
@@ -192,6 +198,7 @@ def test_coverage_does_not_mix_different_providers(db):
         "second-provider",
     }
 
+
 def test_coverage_matrix_shows_unattempted_cases(db):
     from benchmark.ledger import get_coverage_matrix
 
@@ -211,6 +218,7 @@ def test_coverage_matrix_shows_unattempted_cases(db):
     assert second_case["case_id"] == "02"
     assert second_case["total_attempts"] == 0
     assert second_case["not_started"] is True
+
 
 def test_repeated_completion_does_not_overwrite_existing_review(db):
     run_id = create_test_run(db)
@@ -245,6 +253,69 @@ def test_retry_parent_validation_uses_normalized_identifiers(db):
     )
 
     retry = get_attempt(db, retry_id)
+
     assert retry["provider"] == "test-provider"
     assert retry["case_id"] == "01"
     assert retry["idempotency_key"] == "retry-key"
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    ["run_id", "provider", "case_id", "context_condition"],
+)
+def test_retry_rejects_parent_lineage_mismatch(db, mismatch):
+    run_id = create_test_run(db)
+
+    parent_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="parent-key",
+        context_condition="full",
+    )
+
+    child_values = {
+        "run_id": run_id,
+        "provider": "test-provider",
+        "case_id": "01",
+        "context_condition": "full",
+    }
+
+    if mismatch == "run_id":
+        child_values["run_id"] = create_test_run(db)
+    elif mismatch == "provider":
+        child_values["provider"] = "other-provider"
+    elif mismatch == "case_id":
+        child_values["case_id"] = "02"
+    else:
+        child_values["context_condition"] = "reduced"
+
+    with pytest.raises(ValueError):
+        create_attempt(
+            db,
+            **child_values,
+            idempotency_key=f"retry-{mismatch}",
+            attempt_kind="retry",
+            parent_attempt_id=parent_id,
+        )
+
+
+def test_coverage_matrix_counts_explicitly_unattempted_attempts(db):
+    from benchmark.ledger import get_coverage_matrix
+
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+
+    update_attempt_status(db, attempt_id, "unattempted")
+
+    matrix = get_coverage_matrix(db, run_id)
+
+    first_case = next(
+        row for row in matrix
+        if row["provider"] == "test-provider" and row["case_id"] == "01"
+    )
+
+    assert first_case["total_attempts"] == 1
+    assert first_case["unattempted"] == 1
+    assert first_case["not_started"] is True

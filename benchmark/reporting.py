@@ -163,7 +163,7 @@ class ReportGenerator:
                 s == "unattempted" for s in case_statuses.values()
             ),
             attempted_cases=sum(
-                bool([a for a in attempts if a["case_id"] == case_id])
+                case_statuses.get(case_id) != "unattempted"
                 for case_id in case_ids
             ),
             total_attempts=len(attempts),
@@ -226,7 +226,10 @@ class ReportGenerator:
 
         manual_imports = [
             a for a in attempts
-            if self._metadata(a).get("execution_method") == "manual_import"
+            if (
+                self._metadata(a).get("execution_method") == "manual_import"
+                or self._metadata(a).get("import_method") == "manual"
+            )
         ]
         if manual_imports:
             limitations.append(

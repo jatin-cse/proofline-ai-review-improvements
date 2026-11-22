@@ -354,6 +354,7 @@ def get_coverage_matrix(connection, run_id):
 
             counts = {row["status"]: row["count"] for row in rows}
             total = sum(counts.values())
+            attempted = total - counts.get("unattempted", 0)
 
             matrix.append({
                 "provider": provider,
@@ -366,7 +367,7 @@ def get_coverage_matrix(connection, run_id):
                 "running": counts.get("running", 0),
                 "queued": counts.get("queued", 0),
                 "unattempted": counts.get("unattempted", 0),
-                "not_started": total == 0,
+                "not_started": attempted == 0,
             })
 
     return matrix

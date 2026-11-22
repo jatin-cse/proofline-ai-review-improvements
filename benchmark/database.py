@@ -110,19 +110,24 @@ def initialize_database(connection):
 
     connection.executescript(SCHEMA)
 
-    columns = {
-        row["name"]
-        for row in connection.execute(
-            "PRAGMA table_info(benchmark_attempts)"
-        ).fetchall()
-    }
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(benchmark_attempts)"
+            ).fetchall()
+        }
 
-    if "result_metadata_json" not in columns:
-        connection.execute(
-            """
-            ALTER TABLE benchmark_attempts
-            ADD COLUMN result_metadata_json TEXT NOT NULL DEFAULT '{}'
-            """
-        )
+        if "result_metadata_json" not in columns:
+            connection.execute(
+                """
+                ALTER TABLE benchmark_attempts
+                ADD COLUMN result_metadata_json TEXT NOT NULL DEFAULT '{}'
+                """
+            )
 
-    connection.commit()
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise

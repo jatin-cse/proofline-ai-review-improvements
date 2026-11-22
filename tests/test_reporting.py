@@ -1,4 +1,4 @@
-"""Tests for the reporting module."""
+﻿"""Tests for the reporting module."""
 
 import json
 import os
@@ -154,6 +154,103 @@ def test_case_grading_result_counts():
     assert result.correct_count == 1
     assert result.duplicate_count == 0
 
+
+def test_unattempted_only_case_is_not_counted_as_attempted(db_path):
+    connection = connect_database(db_path)
+    initialize_database(connection)
+
+    from benchmark.ledger import create_run, create_attempt, update_attempt_status
+
+    run_id = create_run(connection, "Unattempted reporting test")
+
+    attempt_id = create_attempt(
+        connection,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="unattempted-01",
+    )
+    update_attempt_status(connection, attempt_id, "unattempted")
+    connection.close()
+
+    gen = ReportGenerator(db_path=db_path)
+    report = gen.generate_report(run_id)
+
+    assert report.attempted_cases == 0
+    assert report.unattempted_cases >= 1
+    gen.db.close()
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"execution_method": "manual_import"},
+        {"import_method": "manual"},
+    ],
+)
+def test_manual_import_adds_external_evidence_warning(
+    db_path, tmp_path, metadata
+):
+    from benchmark.ledger import (
+        create_run,
+        create_attempt,
+        update_attempt_status,
+    )
+
+    connection = connect_database(db_path)
+    initialize_database(connection)
+
+    run_id = create_run(connection, "Manual import reporting test")
+
+    attempt_id = create_attempt(
+        connection,
+        run_id=run_id,
+        provider="manual:greptile",
+        case_id="01",
+        idempotency_key="manual-import-01",
+    )
+
+    update_attempt_status(connection, attempt_id, "running")
+    update_attempt_status(
+        connection,
+        attempt_id,
+        "completed",
+        raw_review="Imported external review.",
+    )
+
+    connection.execute(
+        """
+        UPDATE benchmark_attempts
+        SET result_metadata_json = ?
+        WHERE id = ?
+        """,
+        (json.dumps(metadata), attempt_id),
+    )
+    connection.commit()
+    connection.close()
+
+    gen = ReportGenerator(db_path=db_path)
+    report = gen.generate_report(run_id)
+
+    warning = "manually imported from external evidence"
+    assert any(warning in item for item in report.limitations)
+
+    json_path = tmp_path / "manual_import_reporting_test.json"
+    markdown_path = tmp_path / "manual_import_reporting_test.md"
+
+    gen.export_report_json(run_id, str(json_path))
+    gen.export_report_markdown(run_id, str(markdown_path))
+
+    with open(json_path, encoding="utf-8") as file:
+        json_report = json.load(file)
+
+    markdown_report = markdown_path.read_text(encoding="utf-8")
+
+    assert any(
+        warning in item for item in json_report["limitations"]
+    )
+    assert warning in markdown_report
+
+    gen.db.close()
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
