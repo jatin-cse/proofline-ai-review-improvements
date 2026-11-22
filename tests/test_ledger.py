@@ -319,3 +319,67 @@ def test_coverage_matrix_counts_explicitly_unattempted_attempts(db):
     assert first_case["total_attempts"] == 1
     assert first_case["unattempted"] == 1
     assert first_case["not_started"] is True
+
+
+@pytest.mark.parametrize(
+    "kwargs_override",
+    [
+        {"provider": "other-provider"},
+        {"case_id": "02"},
+        {"context_condition": "other-condition"},
+        {"base_commit": "other-base"},
+        {"head_commit": "other-head"},
+    ],
+)
+def test_idempotency_collision_rejects_parameter_drift(db, kwargs_override):
+    run_id = create_test_run(db)
+    create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        context_condition="code_only",
+        base_commit="abc",
+        head_commit="def",
+        idempotency_key="shared-key",
+    )
+
+    base_args = {
+        "connection": db,
+        "run_id": run_id,
+        "provider": "test-provider",
+        "case_id": "01",
+        "context_condition": "code_only",
+        "base_commit": "abc",
+        "head_commit": "def",
+        "idempotency_key": "shared-key",
+    }
+    base_args.update(kwargs_override)
+
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(**base_args)
+
+
+def test_idempotency_identical_parameters_returns_existing_id(db):
+    run_id = create_test_run(db)
+    id1 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        context_condition="code_only",
+        base_commit="abc",
+        head_commit="def",
+        idempotency_key="shared-key",
+    )
+    id2 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        context_condition="code_only",
+        base_commit="abc",
+        head_commit="def",
+        idempotency_key="shared-key",
+    )
+    assert id1 == id2

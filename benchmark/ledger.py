@@ -140,7 +140,7 @@ def create_attempt(
         # A duplicate key means the same trigger was already processed.
         existing = connection.execute(
             """
-            SELECT id
+            SELECT id, provider, case_id, context_condition, base_commit, head_commit
             FROM benchmark_attempts
             WHERE run_id = ? AND idempotency_key = ?
             """,
@@ -148,6 +148,17 @@ def create_attempt(
         ).fetchone()
 
         if existing is not None:
+            if (
+                existing["provider"] != provider
+                or existing["case_id"] != case_id
+                or existing["context_condition"] != context_condition
+                or existing["base_commit"] != base_commit
+                or existing["head_commit"] != head_commit
+            ):
+                raise ValueError(
+                    "Idempotency key collision with differing parameters "
+                    "(provider, case_id, context_condition, base_commit, or head_commit)."
+                )
             return existing["id"]
 
         raise

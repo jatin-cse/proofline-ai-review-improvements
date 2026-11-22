@@ -200,6 +200,11 @@ class GreptileReviewer(BaseRealReviewer):
                 "Greptile API requires X-GitHub-Token for repository access."
             )
 
+        if "\r" in github_token or "\n" in github_token:
+            raise ValueError(
+                "GitHub token contains invalid HTTP header characters."
+            )
+
     def _sanitize_error(self, err_str: str, headers: dict) -> str:
         """Redact API keys, Bearer tokens, and GitHub tokens."""
 
@@ -446,6 +451,7 @@ class GreptileReviewer(BaseRealReviewer):
                 requests.exceptions.Timeout,
                 requests.exceptions.ConnectionError,
                 requests.exceptions.HTTPError,
+                requests.exceptions.RequestException,
                 RuntimeError,
             ) as error:
                 latency_seconds = time.time() - start_time
@@ -488,7 +494,7 @@ class GreptileReviewer(BaseRealReviewer):
                 raise RuntimeError(
                     f"Greptile API error after {attempt} attempt(s): "
                     f"{sanitized_msg}"
-                ) from error
+                ) from None
 
         if last_exception:
             sanitized_msg = self._sanitize_error(
@@ -499,7 +505,7 @@ class GreptileReviewer(BaseRealReviewer):
             raise RuntimeError(
                 f"Greptile API request failed after "
                 f"{max_attempts} attempts: {sanitized_msg}"
-            )
+            ) from None
 
         raise RuntimeError("Greptile API request failed unexpectedly.")
 

@@ -467,3 +467,46 @@ def test_greptile_supports_both_github_token_env_vars(monkeypatch, review_reques
     assert headers2["X-GitHub-Token"] == "gh-token-beta"
 
 
+def test_greptile_github_token_rejects_crlf(monkeypatch, review_request):
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    monkeypatch.setenv("GITHUB_TOKEN", "token-with-\r\ninjection")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    with pytest.raises(ValueError, match="invalid HTTP header characters"):
+        GreptileReviewer(config)
+
+
+def test_greptile_fallback_github_token_rejects_crlf(monkeypatch, review_request):
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GREPTILE_GITHUB_TOKEN", "token-with-\njection")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    with pytest.raises(ValueError, match="invalid HTTP header characters"):
+        GreptileReviewer(config)
+
+
+def test_greptile_invalid_header_exception_handled(monkeypatch, review_request):
+    import requests
+    from unittest.mock import patch
+
+    synth_token = "synthetic-secret-123"
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GREPTILE_BRANCH", "main")
+    monkeypatch.setenv("GITHUB_TOKEN", synth_token)
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    with patch("requests.post", side_effect=requests.exceptions.InvalidHeader(f"Invalid header X-GitHub-Token: {synth_token}")):
+        with pytest.raises(RuntimeError) as exc_info:
+            reviewer.review(review_request)
+
+        err_msg = str(exc_info.value)
+        assert synth_token not in err_msg
+        assert "Greptile API error" in err_msg
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
