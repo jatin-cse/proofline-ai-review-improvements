@@ -1,12 +1,13 @@
+
 """Real AI code reviewer integrations.
 
 This module provides integrations with actual AI code review services.
 Each integration must be tested and documented before use.
 
 IMPORTANT:
-- Never commit API keys or credentials to source control
-- Use environment variables for all secrets
-- Mock reviewer is for testing only and must be labelled as simulated
+- Never commit API keys or credentials to source control.
+- Use environment variables for all secrets.
+- Mock reviewer is for testing only and must be labelled as simulated.
 """
 
 import os
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 tempfile = __import__("tempfile")
 from urllib.parse import urlparse
+
 import requests
 
 from benchmark.reviewer import (
@@ -30,78 +32,165 @@ from benchmark.reviewer import (
 
 
 class SafeRedirectSession(requests.Session):
-    """Requests session that drops sensitive credentials on cross-origin redirects
-    and validates redirect destinations against an allowed list of origins."""
+    """Requests session that validates redirect destinations and removes
+    sensitive credentials whenever the effective origin changes.
+    """
 
-    def __init__(self, initial_origin: str = None, allowed_redirect_origins: set[str] = None, *args, **kwargs):
+    def __init__(
+        self,
+        initial_origin: str = None,
+        allowed_redirect_origins: set[str] = None,
+        *args,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
+
         parsed_init = urlparse(initial_origin) if initial_origin else None
-        self.initial_origin = parsed_init.hostname.lower() if parsed_init and parsed_init.hostname else None
+        self.initial_origin = (
+            parsed_init.hostname.lower()
+            if parsed_init and parsed_init.hostname
+            else None
+        )
 
         normalized_allowed = set()
+
         if allowed_redirect_origins:
             for origin in allowed_redirect_origins:
-                if "://" in origin:
-                    p = urlparse(origin)
-                    if p.hostname:
-                        normalized_allowed.add(p.hostname.lower())
-                else:
-                    host = origin.split(":")[0].lower()
-                    normalized_allowed.add(host)
-        self.allowed_redirect_origins = normalized_allowed
-        self.max_redirects = 5 # Prevent infinite redirect loops
+                if not isinstance(origin, str) or not origin.strip():
+                    raise ValueError(
+                        "Allowed redirect origins must be non-empty strings."
+                    )
 
-        if self.initial_origin and self.initial_origin not in self.allowed_redirect_origins:
-            raise ValueError(f"Initial origin {self.initial_origin} is not in the allowed redirect origins.")
+                origin = origin.strip()
+
+                if "://" in origin:
+                    parsed = urlparse(origin)
+
+                    if parsed.scheme.lower() != "https":
+                        raise ValueError(
+                            "Allowed redirect origins must use HTTPS."
+                        )
+
+                    if parsed.username or parsed.password:
+                        raise ValueError(
+                            "Allowed redirect origins cannot contain credentials."
+                        )
+
+                    try:
+                        port = parsed.port
+                    except (ValueError, TypeError, OverflowError) as error:
+                        raise ValueError(
+                            f"Malformed allowed redirect origin port: {error}"
+                        ) from error
+
+                    if port is not None and port != 443:
+                        raise ValueError(
+                            "Allowed redirect origins must use port 443."
+                        )
+
+                    if parsed.hostname:
+                        normalized_allowed.add(parsed.hostname.lower())
+                else:
+                    host = origin.lower()
+
+                    if "/" in host or "@" in host or "?" in host or "#" in host:
+                        raise ValueError(
+                            f"Invalid allowed redirect hostname: {origin}"
+                        )
+
+                    normalized_allowed.add(host)
+
+        self.allowed_redirect_origins = normalized_allowed
+        self.max_redirects = 5
+
+        if (
+            self.initial_origin
+            and self.initial_origin not in self.allowed_redirect_origins
+        ):
+            raise ValueError(
+                f"Initial origin {self.initial_origin} "
+                "is not in the allowed redirect origins."
+            )
+
+    @staticmethod
+    def _get_effective_origin(parsed):
+        """Return normalized (scheme, hostname, effective port)."""
+
+        try:
+            scheme = (parsed.scheme or "https").lower()
+            hostname = (parsed.hostname or "").lower()
+            port = parsed.port
+        except (ValueError, TypeError, OverflowError) as error:
+            raise requests.exceptions.HTTPError(
+                f"Malformed redirect port or hostname: {error}"
+            ) from error
+
+        if port is None:
+            port = 443 if scheme == "https" else 80
+
+        return scheme, hostname, port
 
     def rebuild_auth(self, prepared_request, response):
-        orig_url = getattr(getattr(response, "request", None), "url", None) or response.url
+        """Validate redirect destination and prevent credential leakage."""
+
+        orig_url = (
+        getattr(getattr(response, "request", None), "url", None)
+        or getattr(response, "url", None)
+        )
         new_url = prepared_request.url
 
-        # Perform default rebuild_auth behavior first
+        if not orig_url or not new_url:
+            return super().rebuild_auth(prepared_request, response)
+
+        try:
+            original_parsed = urlparse(orig_url)
+            destination_parsed = urlparse(new_url)
+        except (ValueError, TypeError) as error:
+            raise requests.exceptions.HTTPError(
+                f"Malformed redirect URL: {error}"
+            ) from error
+
+        original_origin = self._get_effective_origin(original_parsed)
+        destination_origin = self._get_effective_origin(destination_parsed)
+
+        # Strip credentials before validation, including for rejected redirects.
+        if original_origin != destination_origin:
+            prepared_request.headers.pop("Authorization", None)
+            prepared_request.headers.pop("X-GitHub-Token", None)
+
+        if (
+            destination_parsed.username is not None
+            or destination_parsed.password is not None
+        ):
+            raise requests.exceptions.HTTPError(
+                f"Redirect destination cannot contain embedded credentials."
+            )
+
+        scheme, hostname, port = destination_origin
+
+        if scheme != "https":
+            raise requests.exceptions.HTTPError(
+               f"Redirect to non-HTTPS scheme rejected: {scheme}"
+         )
+
+        if port != 443:
+            raise requests.exceptions.HTTPError(
+                f"Redirect port must be 443, got {port}"
+            )
+
+        if not hostname:
+            raise requests.exceptions.HTTPError(
+                f"Redirect destination missing hostname."
+            )
+
+        if hostname not in self.allowed_redirect_origins:
+            raise requests.exceptions.HTTPError(
+                f"Redirect to untrusted origin: {hostname}. "
+                f"Allowed origins: {self.allowed_redirect_origins}"
+            )
+
+        # Preserve Requests' normal authentication handling.
         super().rebuild_auth(prepared_request, response)
-
-        if orig_url and new_url:
-            p1 = urlparse(orig_url)
-            p2 = urlparse(new_url)
-
-            # Credential leakage prevention on cross-origin redirect
-            if p1.scheme != p2.scheme or p1.netloc != p2.netloc:
-                prepared_request.headers.pop("Authorization", None)
-                prepared_request.headers.pop("X-GitHub-Token", None)
-
-            scheme1 = p1.scheme.lower()
-            scheme2 = p2.scheme.lower()
-
-            if scheme2 != "https":
-                raise requests.exceptions.HTTPError(f"Redirect to non-HTTPS scheme rejected: {scheme2}")
-
-            if scheme1 == "https" and scheme2 == "http":
-                raise requests.exceptions.HTTPError("HTTPS-to-HTTP downgrade redirect rejected.")
-
-            try:
-                port = p2.port
-            except (ValueError, TypeError, OverflowError) as e:
-                raise requests.exceptions.HTTPError(f"Malformed redirect port: {e}") from e
-
-            if port is not None and port != 443:
-                raise requests.exceptions.HTTPError(f"Redirect port must be 443, got {port}")
-
-            try:
-                hostname = p2.hostname
-            except (ValueError, TypeError) as e:
-                raise requests.exceptions.HTTPError(f"Malformed redirect hostname: {e}") from e
-
-            if not hostname:
-                raise requests.exceptions.HTTPError("Redirect destination missing hostname.")
-
-            if hostname.lower() not in self.allowed_redirect_origins:
-                raise requests.exceptions.HTTPError(
-                    f"Redirect to untrusted origin: {hostname}. "
-                    f"Allowed origins: {self.allowed_redirect_origins}"
-                )
-
-
 
 @dataclass
 class ReviewerConfig:
@@ -116,11 +205,13 @@ class ReviewerConfig:
     def __post_init__(self):
         if self.extra_headers is None:
             self.extra_headers = {}
+
         reserved = {"authorization", "x-github-token"}
-        for k in self.extra_headers.keys():
-            if k.lower() in reserved:
+
+        for key in self.extra_headers.keys():
+            if key.lower() in reserved:
                 raise ValueError(
-                    f"Reserved authentication header not allowed in extra_headers: {k}"
+                    f"Reserved authentication header not allowed in extra_headers: {key}"
                 )
 
     def get_api_key(self) -> str | None:
@@ -162,7 +253,9 @@ class ManualImportReviewer(BaseRealReviewer):
             model=None,
             extra_headers={},
         )
+
         super().__init__(config)
+
         self.provider_name = provider_name
         self._review_storage = {}
 
@@ -199,9 +292,12 @@ class ManualImportReviewer(BaseRealReviewer):
 
         key = (case_id, base_commit, head_commit, model)
         self._review_storage[key] = result
+
         fallback_key = (case_id, base_commit, head_commit, None)
+
         if fallback_key not in self._review_storage:
             self._review_storage[fallback_key] = result
+
         return result
 
     def review(self, request: ReviewRequest) -> ReviewResult:
@@ -225,23 +321,43 @@ class ManualImportReviewer(BaseRealReviewer):
             request.head_commit,
             None,
         )
+
         if fallback_key in self._review_storage:
             cached = self._review_storage[fallback_key]
-            if cached.model and requested_model and cached.model != requested_model:
+
+            if (
+                cached.model
+                and requested_model
+                and cached.model != requested_model
+            ):
                 raise ValueError(
-                    f"Model mismatch during replay: requested model '{requested_model}' "
-                    f"does not match review recorded for model '{cached.model}'."
+                    f"Model mismatch during replay: requested model "
+                    f"'{requested_model}' does not match review recorded "
+                    f"for model '{cached.model}'."
                 )
+
             return cached
 
-        for (c_id, b_com, h_com, m), res in self._review_storage.items():
-            if c_id == request.case_id and b_com == request.base_commit and h_com == request.head_commit:
-                if requested_model and res.model and res.model != requested_model:
+        for (case_id, base_commit, head_commit, model), result in (
+            self._review_storage.items()
+        ):
+            if (
+                case_id == request.case_id
+                and base_commit == request.base_commit
+                and head_commit == request.head_commit
+            ):
+                if (
+                    requested_model
+                    and result.model
+                    and result.model != requested_model
+                ):
                     raise ValueError(
-                        f"Model mismatch during replay: requested model '{requested_model}' "
-                        f"does not match review recorded for model '{res.model}'."
+                        f"Model mismatch during replay: requested model "
+                        f"'{requested_model}' does not match review recorded "
+                        f"for model '{result.model}'."
                     )
-                return res
+
+                return result
 
         raise NotImplementedError(
             f"No imported review matches case '{request.case_id}' "
@@ -271,44 +387,63 @@ class GreptileReviewer(BaseRealReviewer):
     @classmethod
     def add_trusted_origin(cls, origin: str):
         """Add a trusted origin to the allowed Greptile base URL origins."""
+
         if not origin or not isinstance(origin, str) or not origin.strip():
             raise ValueError("Origin must be a non-empty string.")
+
         raw_origin = origin.strip()
+
         if "?" in raw_origin or "#" in raw_origin:
-            raise ValueError("Origin cannot contain query strings or fragments.")
+            raise ValueError(
+                "Origin cannot contain query strings or fragments."
+            )
 
         try:
             parsed = urlparse(raw_origin)
-        except Exception as e:
-            raise ValueError(f"Malformed origin URL: {e}") from e
+        except Exception as error:
+            raise ValueError(f"Malformed origin URL: {error}") from error
 
         if parsed.scheme.lower() != "https":
-            raise ValueError(f"Origin must use https scheme, got: '{parsed.scheme}'")
+            raise ValueError(
+                f"Origin must use https scheme, got: '{parsed.scheme}'"
+            )
 
         if not parsed.netloc:
             raise ValueError("Origin missing hostname/netloc.")
 
         if parsed.username or parsed.password:
-            raise ValueError("Origin cannot contain embedded credentials.")
+            raise ValueError(
+                "Origin cannot contain embedded credentials."
+            )
 
         try:
             port = parsed.port
-        except (ValueError, TypeError, OverflowError) as e:
-            raise ValueError(f"Malformed origin port: {e}") from e
+        except (ValueError, TypeError, OverflowError) as error:
+            raise ValueError(
+                f"Malformed origin port: {error}"
+            ) from error
 
         if port is not None and port != 443:
-            raise ValueError(f"Origin port must be 443 or default, got: {port}")
+            raise ValueError(
+                f"Origin port must be 443 or default, got: {port}"
+            )
 
         if parsed.query or parsed.fragment:
-            raise ValueError("Origin cannot contain query strings or fragments.")
+            raise ValueError(
+                "Origin cannot contain query strings or fragments."
+            )
 
         if parsed.path and parsed.path != "/":
-            raise ValueError(f"Origin cannot contain subpaths, got path: '{parsed.path}'")
+            raise ValueError(
+                f"Origin cannot contain subpaths, got path: '{parsed.path}'"
+            )
 
         try:
             hostname = parsed.hostname
-        except (ValueError, TypeError) as e:
-            raise ValueError(f"Malformed origin hostname: {e}") from e
+        except (ValueError, TypeError) as error:
+            raise ValueError(
+                f"Malformed origin hostname: {error}"
+            ) from error
 
         if not hostname:
             raise ValueError("Origin missing hostname.")
@@ -317,60 +452,92 @@ class GreptileReviewer(BaseRealReviewer):
 
     def _validate_base_url(self, base_url: str | None) -> str:
         """Validate Greptile base URL against strict trust boundaries and allowlist."""
+
         if base_url is None:
             return "https://api.greptile.com/v2"
 
         if not isinstance(base_url, str) or not base_url.strip():
-            raise ValueError("Greptile base_url cannot be empty or blank.")
+            raise ValueError(
+                "Greptile base_url cannot be empty or blank."
+            )
 
         raw_url = base_url.strip()
+
         if "?" in raw_url or "#" in raw_url:
-            raise ValueError("Greptile base_url cannot contain query strings or fragments.")
+            raise ValueError(
+                "Greptile base_url cannot contain query strings or fragments."
+            )
 
         try:
             parsed = urlparse(raw_url)
-        except Exception as e:
-            raise ValueError(f"Malformed Greptile base_url: {e}") from e
+        except Exception as error:
+            raise ValueError(
+                f"Malformed Greptile base_url: {error}"
+            ) from error
 
         if parsed.scheme.lower() != "https":
-            raise ValueError(f"Greptile base_url must use https scheme, got: '{parsed.scheme}'")
+            raise ValueError(
+                f"Greptile base_url must use https scheme, got: '{parsed.scheme}'"
+            )
 
         if not parsed.netloc:
-            raise ValueError("Greptile base_url missing hostname/netloc.")
+            raise ValueError(
+                "Greptile base_url missing hostname/netloc."
+            )
 
         if "@" in parsed.netloc or parsed.username or parsed.password:
-            raise ValueError("Greptile base_url cannot contain embedded username or password credentials.")
+            raise ValueError(
+                "Greptile base_url cannot contain embedded username "
+                "or password credentials."
+            )
 
         try:
             port = parsed.port
-        except (ValueError, TypeError, OverflowError) as e:
-            raise ValueError(f"Malformed Greptile base_url port: {e}") from e
+        except (ValueError, TypeError, OverflowError) as error:
+            raise ValueError(
+                f"Malformed Greptile base_url port: {error}"
+            ) from error
 
         if port is not None and port != 443:
-            raise ValueError(f"Greptile base_url port must be 443 or default, got: {port}")
+            raise ValueError(
+                f"Greptile base_url port must be 443 or default, got: {port}"
+            )
 
         if parsed.query or parsed.fragment:
-            raise ValueError("Greptile base_url cannot contain query strings or fragments.")
+            raise ValueError(
+                "Greptile base_url cannot contain query strings or fragments."
+            )
 
         if parsed.path not in ("/v2", "/v2/"):
-            raise ValueError(f"Greptile base_url path must be '/v2' or '/v2/', got: '{parsed.path}'")
+            raise ValueError(
+                f"Greptile base_url path must be '/v2' or '/v2/', "
+                f"got: '{parsed.path}'"
+            )
 
         try:
             hostname = parsed.hostname
-        except (ValueError, TypeError) as e:
-            raise ValueError(f"Malformed Greptile base_url hostname: {e}") from e
+        except (ValueError, TypeError) as error:
+            raise ValueError(
+                f"Malformed Greptile base_url hostname: {error}"
+            ) from error
 
         if not hostname:
-            raise ValueError("Greptile base_url missing hostname.")
+            raise ValueError(
+                "Greptile base_url missing hostname."
+            )
 
         hostname_lower = hostname.lower()
+
         if hostname_lower not in self._ALLOWED_GREPTILE_ORIGINS:
-            raise ValueError(f"Greptile base_url hostname '{hostname_lower}' is not in the trusted allowlist.")
+            raise ValueError(
+                f"Greptile base_url hostname '{hostname_lower}' "
+                "is not in the trusted allowlist."
+            )
 
         return raw_url.rstrip("/")
 
     def _validate_config(self):
-        # Validate base URL first before touching api_key or tokens
+        # Validate base URL first before touching API keys or tokens.
         self._validate_base_url(self.config.base_url)
 
         api_key = self.config.get_api_key()
@@ -439,7 +606,10 @@ class GreptileReviewer(BaseRealReviewer):
         auth_header = headers.get("Authorization")
 
         if auth_header:
-            sanitized = sanitized.replace(auth_header, "[REDACTED]")
+            sanitized = sanitized.replace(
+                auth_header,
+                "[REDACTED]",
+            )
 
             if auth_header.startswith("Bearer "):
                 token_part = auth_header[7:]
@@ -453,7 +623,10 @@ class GreptileReviewer(BaseRealReviewer):
         gh_token = headers.get("X-GitHub-Token")
 
         if gh_token:
-            sanitized = sanitized.replace(gh_token, "[REDACTED]")
+            sanitized = sanitized.replace(
+                gh_token,
+                "[REDACTED]",
+            )
 
         return sanitized
 
@@ -501,11 +674,26 @@ class GreptileReviewer(BaseRealReviewer):
             f"{request.context_condition}."
         )
 
-        base_c = (request.base_commit or "unknown")[:7]
-        head_c = (request.head_commit or "unknown")[:7]
-        attempt_part = f"-att-{request.attempt_id}" if request.attempt_id is not None else ""
-        query_id = f"query-{request.case_id}-{request.context_condition}-{base_c}-{head_c}{attempt_part}"
-        session_id = f"benchmark-{request.case_id}-{request.context_condition}-{base_c}-{head_c}{attempt_part}"
+        base_commit = (request.base_commit or "unknown")[:7]
+        head_commit = (request.head_commit or "unknown")[:7]
+        uuid_part = (request.attempt_uuid or "").strip()
+
+        if not uuid_part and request.attempt_id is not None:
+            uuid_part = f"att-{request.attempt_id}"
+
+        parts = [
+            "benchmark",
+            request.case_id,
+            request.context_condition,
+            base_commit,
+            head_commit,
+        ]
+
+        if uuid_part:
+            parts.append(uuid_part)
+
+        session_id = "-".join(parts)
+        query_id = session_id.replace("benchmark-", "query-", 1)
 
         payload = {
             "messages": [
@@ -614,10 +802,6 @@ class GreptileReviewer(BaseRealReviewer):
     def review(self, request: ReviewRequest) -> ReviewResult:
         """Submit a review with bounded retries and safe error handling."""
 
-        import requests
-
-        endpoint, headers, payload = self._build_request_payload(request)
-
         max_attempts = 3
         backoff_factor = 1.0
 
@@ -630,9 +814,13 @@ class GreptileReviewer(BaseRealReviewer):
             start_time = time.time()
 
             try:
+                endpoint, headers, payload = self._build_request_payload(
+                    request
+                )
+
                 with SafeRedirectSession(
                     initial_origin=endpoint,
-                    allowed_redirect_origins=self._ALLOWED_GREPTILE_ORIGINS
+                    allowed_redirect_origins=self._ALLOWED_GREPTILE_ORIGINS,
                 ) as session:
                     response = session.post(
                         endpoint,
@@ -648,22 +836,23 @@ class GreptileReviewer(BaseRealReviewer):
                     quota_exceeded = True
                     break
 
-                if response.status_code in {500, 502, 503, 504}:
-                    if attempt < max_attempts:
-                        time.sleep(
-                            backoff_factor * (2 ** (attempt - 1))
-                        )
-                        continue
-
-                    response.raise_for_status()
+                if response.status_code != 200:
+                    http_error = requests.exceptions.HTTPError(
+                        f"Unexpected HTTP response status "
+                        f"{response.status_code}: {response.text[:200]}"
+                    )
+                    http_error.response = response
+                    raise http_error
 
                 response.raise_for_status()
 
                 try:
                     data = response.json()
-                except ValueError as json_err:
-                    malformed_json_msg = self._sanitize_error(str(json_err), headers)
-                    del json_err
+                except ValueError as json_error:
+                    malformed_json_msg = self._sanitize_error(
+                        str(json_error),
+                        headers,
+                    )
                     break
 
                 return self._parse_response(
@@ -679,8 +868,6 @@ class GreptileReviewer(BaseRealReviewer):
                 requests.exceptions.RequestException,
                 RuntimeError,
             ) as error:
-                latency_seconds = time.time() - start_time
-
                 status_code = getattr(
                     getattr(error, "response", None),
                     "status_code",
@@ -702,11 +889,11 @@ class GreptileReviewer(BaseRealReviewer):
                     )
                 )
 
-                error_msg = str(error)
                 failed_attempt = attempt
-                failed_error_msg = self._sanitize_error(error_msg, headers)
-
-                del error
+                failed_error_msg = self._sanitize_error(
+                    str(error),
+                    locals().get("headers", {}),
+                )
 
                 if is_transient and attempt < max_attempts:
                     time.sleep(
@@ -733,13 +920,15 @@ class GreptileReviewer(BaseRealReviewer):
                     f"Greptile API request failed after "
                     f"{max_attempts} attempts: {failed_error_msg}"
                 )
-            else:
-                raise RuntimeError(
-                    f"Greptile API error after {failed_attempt} attempt(s): "
-                    f"{failed_error_msg}"
-                )
 
-        raise RuntimeError("Greptile API request failed unexpectedly.")
+            raise RuntimeError(
+                f"Greptile API error after {failed_attempt} attempt(s): "
+                f"{failed_error_msg}"
+            )
+
+        raise RuntimeError(
+            "Greptile API request failed unexpectedly."
+        )
 
 
 class CodeRabbitReviewer(BaseRealReviewer):
@@ -859,6 +1048,11 @@ if __name__ == "__main__":
 
     if provider.startswith("manual:") and "--import" in sys.argv:
         idx = sys.argv.index("--import")
+
+        if idx + 1 >= len(sys.argv):
+            print("Error: --import requires a review file path.")
+            sys.exit(1)
+
         review_file = sys.argv[idx + 1]
 
         reviewer = create_reviewer_from_env(provider)
@@ -891,11 +1085,13 @@ if __name__ == "__main__":
             reviewer = create_reviewer_from_env(provider)
 
             print(f"Created reviewer: {reviewer.name}")
+
             config_valid = (
                 reviewer.config.get_api_key() is not None
                 if hasattr(reviewer, "config")
                 else True
             )
+
             print(f"Config valid: {config_valid}")
 
         except ValueError as error:

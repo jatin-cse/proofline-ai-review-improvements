@@ -667,6 +667,53 @@ def test_real_reviewers_cli_greptile(monkeypatch, capsys):
     assert "Config valid: True" in output
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.example.com:invalid/path",
+        "https://api.example.com:99999/path",
+    ],
+)
+def test_malformed_redirect_ports_rejection(url):
+    from urllib.parse import urlparse
+    from benchmark.real_reviewers import SafeRedirectSession
+    import requests
+
+    with pytest.raises(
+        requests.exceptions.HTTPError,
+        match="Malformed redirect port",
+    ):
+        SafeRedirectSession._get_effective_origin(urlparse(url))
+def test_terminal_http_302_307_explicit_rejection(monkeypatch, review_request):
+    from benchmark.real_reviewers import GreptileReviewer, ReviewerConfig
+    import requests
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("GREPTILE_API_KEY", "test-key")
+    monkeypatch.setenv("GREPTILE_REPOSITORY", "org/repo")
+    config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
+    reviewer = GreptileReviewer(config)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 302
+    mock_resp.text = '{"message": "Redirected message body"}'
+    mock_resp.json.return_value = {"message": "Redirected message body"}
+
+    with patch("requests.Session.post", return_value=mock_resp):
+        with pytest.raises((requests.exceptions.HTTPError, RuntimeError), match="Unexpected HTTP response status 302"):
+            reviewer.review(review_request)
+
+    mock_resp_307 = MagicMock()
+    mock_resp_307.status_code = 307
+    mock_resp_307.text = '{"message": "Temporary redirect message"}'
+    mock_resp_307.json.return_value = {"message": "Temporary redirect message"}
+
+    with patch("requests.Session.post", return_value=mock_resp_307):
+        with pytest.raises((requests.exceptions.HTTPError, RuntimeError), match="Unexpected HTTP response status 307"):
+            reviewer.review(review_request)
+
+
+
 def test_safe_redirect_session_cross_origin_strips_credentials():
     from benchmark.real_reviewers import SafeRedirectSession
     import requests
