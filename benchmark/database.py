@@ -224,7 +224,22 @@ def initialize_database(connection):
             has_run_fk = any(fk["table"] == "benchmark_runs" for fk in fk_list)
             has_parent_fk = any(fk["table"] == "benchmark_attempts" for fk in fk_list)
 
-            if not has_run_fk or not has_parent_fk:
+            table_sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='benchmark_attempts'"
+            ).fetchone()
+            table_ddl = table_sql["sql"] if table_sql and table_sql["sql"] else ""
+
+            has_attempt_kind_check = "attempt_kind" in table_ddl and "CHECK" in table_ddl and "initial" in table_ddl
+            has_status_check = "status" in table_ddl and "CHECK" in table_ddl and "queued" in table_ddl
+
+            needs_reconstruction = (
+                not has_run_fk
+                or not has_parent_fk
+                or not has_attempt_kind_check
+                or not has_status_check
+            )
+
+            if needs_reconstruction:
                 orphans = connection.execute(
                     "SELECT COUNT(*) FROM benchmark_attempts WHERE run_id NOT IN (SELECT id FROM benchmark_runs)"
                 ).fetchone()[0]

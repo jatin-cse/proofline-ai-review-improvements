@@ -534,6 +534,88 @@ def test_schema_migration_and_idempotent_init(tmp_path):
     conn.close()
 
 
+def test_migration_missing_attempt_kind_check_with_fk(tmp_path):
+    db_path = tmp_path / "legacy_missing_kind_check.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            attempt_kind TEXT NOT NULL DEFAULT 'initial',
+            parent_attempt_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'queued',
+            FOREIGN KEY (run_id) REFERENCES benchmark_runs(id),
+            FOREIGN KEY (parent_attempt_id) REFERENCES benchmark_attempts(id)
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Run 1');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, attempt_kind, status)
+        VALUES (1, 1, 'mock', '01', 'key-1', 'initial', 'queued');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    initialize_database(conn)
+
+    table_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='benchmark_attempts'").fetchone()["sql"]
+    assert "CHECK" in table_sql
+    assert "attempt_kind" in table_sql
+
+    row = conn.execute("SELECT * FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["run_id"] == 1
+    assert row["provider"] == "mock"
+    assert row["case_id"] == "01"
+
+    initialize_database(conn)
+    conn.close()
+
+
+def test_migration_missing_status_check_with_fk(tmp_path):
+    db_path = tmp_path / "legacy_missing_status_check.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            attempt_kind TEXT NOT NULL DEFAULT 'initial',
+            parent_attempt_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'queued',
+            FOREIGN KEY (run_id) REFERENCES benchmark_runs(id),
+            FOREIGN KEY (parent_attempt_id) REFERENCES benchmark_attempts(id)
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Run 1');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, attempt_kind, status)
+        VALUES (1, 1, 'mock', '01', 'key-1', 'initial', 'queued');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    initialize_database(conn)
+
+    table_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='benchmark_attempts'").fetchone()["sql"]
+    assert "CHECK" in table_sql
+    assert "status" in table_sql
+
+    row = conn.execute("SELECT * FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["status"] == "queued"
+
+    initialize_database(conn)
+    conn.close()
+
+
 def test_concurrent_claims_exactly_one_succeeds(db):
     """Test item 4: Exactly one successful concurrent claim."""
     run_id = create_test_run(db)
@@ -1235,6 +1317,50 @@ def test_expired_lease_terminal_update_rejected(db):
     res = update_attempt_status(
         db, attempt_id, "completed", raw_review="Late review",
         worker_id="worker-exp", lease_generation=gen
+    )
+    assert res is False
+
+
+def test_lease_duration_validation(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id, key="duration-test")
+    with pytest.raises(ValueError, match="Lease duration must be an integer"):
+        claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=None)
+    with pytest.raises(ValueError, match="Lease duration must be an integer"):
+        claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=False)
+    with pytest.raises(ValueError, match="Lease duration must be an integer"):
+        claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=True)
+    with pytest.raises(ValueError, match="Lease duration must be an integer"):
+        claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300.5)
+    with pytest.raises(ValueError, match="Lease duration must be a positive integer"):
+        claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=0)
+    with pytest.raises(ValueError, match="Lease duration must be a positive integer"):
+        claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=-10)
+
+    claim_res = claim_attempt(db, attempt_id, "worker-1", lease_duration_seconds=300)
+    assert claim_res is not None
+    _, gen = claim_res
+    with pytest.raises(ValueError, match="Lease duration must be an integer"):
+        renew_lease(db, attempt_id, "worker-1", gen, lease_duration_seconds="300")
+    with pytest.raises(ValueError, match="Lease duration must be a positive integer"):
+        renew_lease(db, attempt_id, "worker-1", gen, lease_duration_seconds=0)
+
+
+def test_null_lease_expiration_renewal_and_update_rejected(db):
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id, key="null-lease-key")
+    claim_res = claim_attempt(db, attempt_id, "worker-null", lease_duration_seconds=300)
+    assert claim_res is not None
+    _, gen = claim_res
+
+    db.execute("UPDATE benchmark_attempts SET lease_expires_at = NULL WHERE id = ?", (attempt_id,))
+    db.commit()
+
+    assert renew_lease(db, attempt_id, "worker-null", gen, lease_duration_seconds=300) is False
+
+    res = update_attempt_status(
+        db, attempt_id, "completed", raw_review="Review",
+        worker_id="worker-null", lease_generation=gen
     )
     assert res is False
 
