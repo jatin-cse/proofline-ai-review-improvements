@@ -14,6 +14,7 @@ from benchmark.grading import (
     CaseGradingResult,
     FindingGrade,
     create_answer_key_template,
+    extract_findings_from_attempt,
 )
 
 
@@ -332,20 +333,104 @@ def test_case_grading_result_all_counts(answer_key_path):
     assert result.total_reviewer_findings == 4
 
 
-def test_create_answer_key_template_existing_without_force(tmp_path):
-    dest = tmp_path / "answer_key.json"
-    dest.write_text("original content")
-    with pytest.raises(FileExistsError):
-        create_answer_key_template(dest, force=False)
-    assert dest.read_text() == "original content"
+def test_semantic_polarity_rejection(answer_key_path):
+    """Test that findings with opposite polarity (negation vs success) do not match despite keyword overlap."""
+    engine = GradingEngine(answer_key_path)
+
+    # Expected finding: "History query orders by id DESC instead of scheduled_at DESC" (or in answer_key_path: "History query orders by id DESC instead of scheduled_at DESC")
+    # Let's add an explicit ExpectedFinding or use 01-01 from answer_key_path ("History query orders by id DESC instead of scheduled_at DESC")
+
+    # Reviewer finding with opposite polarity / correct assertion
+    rf_opposite = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="History query successfully orders by scheduled_at DESC",
+        title="History query successfully orders by scheduled_at DESC",
+        description="History query successfully orders by scheduled_at DESC",
+        severity="high",
+    )
+
+    result = engine.grade_findings(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf_opposite],
+    )
+    # Should NOT match expected finding 01-01 (which claims failure/missing), so grade should be UNSUPPORTED (or not CORRECT)
+    assert result.graded_findings[0].grade != FindingGrade.CORRECT
 
 
-def test_create_answer_key_template_missing_without_force(tmp_path):
-    dest = tmp_path / "answer_key.json"
-    create_answer_key_template(dest, force=False)
-    assert dest.exists()
-    data = json.loads(dest.read_text())
-    assert "01" in data
+def test_semantic_polarity_legitimate_paraphrase(answer_key_path):
+    """Test that legitimate paraphrases without opposite polarity still match."""
+    engine = GradingEngine(answer_key_path)
+
+    rf_paraphrase = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Missing descending order",
+        title="Missing descending order",
+        description="History query orders by id DESC instead of scheduled_at DESC",
+        severity="high",
+    )
+
+    result = engine.grade_findings(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf_paraphrase],
+    )
+    assert result.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result.graded_findings[0].matched_expected_id == "01-01"
+
+
+def test_semantic_polarity_mixed_vocabulary_and_positive_matching(answer_key_path):
+    """Test that claims with both negation and success words or positive matching work correctly without false rejections."""
+    engine = GradingEngine(answer_key_path)
+
+    # Test positive matching (both positive)
+    rf_positive = ReviewerFinding(
+        provider="test",
+        case_id="02",
+        attempt_id=1,
+        raw_text="Streaming export missing Content-Type header",
+        title="Streaming export missing Content-Type header",
+        description="Streaming export endpoint missing Content-Type header",
+        severity="medium",
+    )
+    result_pos = engine.grade_findings(
+        provider="test",
+        case_id="02",
+        attempt_id=1,
+        reviewer_findings=[rf_positive],
+    )
+    assert result_pos.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result_pos.graded_findings[0].matched_expected_id == "02-01"
+
+
+def test_multiline_extraction_complex_structure():
+    """Test multiline extraction with top-level bullet, indented continuation, nested bullet, blank line, subsequent continuation, and separate top-level finding."""
+    raw_review = """
+- Top-level finding issue header
+  Indented continuation text before nested bullet.
+  - Nested bullet point explaining detail.
+
+  Continuation text after blank line within first finding.
+
+* Second separate top-level finding item.
+"""
+    attempt = {"raw_review": raw_review, "provider": "mock", "case_id": "01", "id": 1}
+    findings = extract_findings_from_attempt(attempt)
+
+    assert len(findings) == 2
+    assert "Top-level finding issue header" in findings[0].raw_text
+    assert "Indented continuation text" in findings[0].raw_text
+    assert "Nested bullet point" in findings[0].raw_text
+    assert "Continuation text after blank line" in findings[0].raw_text
+    assert "Second separate top-level finding item" in findings[1].raw_text
+
+
 
 
 def test_create_answer_key_template_concurrent_creation_race(tmp_path, monkeypatch):

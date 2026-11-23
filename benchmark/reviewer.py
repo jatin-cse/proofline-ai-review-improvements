@@ -37,6 +37,7 @@ class ReviewRequest:
     context_condition: str = "code_only"
     attempt_id: int | None = None
     attempt_uuid: str | None = None
+    evidence_content: str | None = None
 
 
 @dataclass

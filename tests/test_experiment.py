@@ -394,6 +394,113 @@ def test_apply_patch_worktree_remove_failure_surfaces_error(tmp_path):
             runner.apply_patch(patch_path)
 
 
+def test_apply_patch_unprefixed_paths(tmp_path):
+    """Targeted regression check: apply patch with unprefixed paths (reports.py instead of a/reports.py)."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    reports_file = repo_dir / "reports.py"
+    reports_file.write_text("def migrate(): pass\n")
+    run_git("add", "reports.py")
+    run_git("commit", "-m", "Initial reports")
+
+    case_dir = repo_dir / "cases" / "04"
+    case_dir.mkdir(parents=True)
+    patch_path = case_dir / "unprefixed.patch"
+    patch_path.write_text(
+        "--- reports.py\n"
+        "+++ reports.py\n"
+        "@@ -1 +1 @@\n"
+        "-def migrate(): pass\n"
+        "+def migrate(): return True\n"
+    )
+
+    runner = ExperimentRunner(db_path=str(tmp_path / "test.sqlite3"), repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    head_commit = runner.apply_patch(patch_path)
+    assert len(head_commit) == 40
+
+    show_res = subprocess.run(
+        ["git", "show", "--pretty=", head_commit],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "return True" in show_res.stdout
+
+
+def test_evidence_content_propagation_to_reviewer(tmp_path):
+    """Test that evidence.md content is successfully loaded and propagated into ReviewRequest and reviewer payload."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def run_git(*args):
+        subprocess.run(["git"] + list(args), cwd=str(repo_dir), check=True, capture_output=True, text=True)
+
+    run_git("init")
+    run_git("config", "core.autocrlf", "false")
+    run_git("config", "user.name", "Test User")
+    run_git("config", "user.email", "test@example.com")
+
+    f = repo_dir / "code.py"
+    f.write_text("x = 1\n")
+    run_git("add", "code.py")
+    run_git("commit", "-m", "init")
+
+    case_dir = repo_dir / "cases" / "01"
+    case_dir.mkdir(parents=True)
+    (case_dir / "title.txt").write_text("Test Case")
+    (case_dir / "body.md").write_text("Body")
+    (case_dir / "change.patch").write_text("diff --git a/code.py b/code.py\n--- a/code.py\n+++ b/code.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+
+    unique_evidence = "UNIQUE_EVIDENCE_SECRET_MARKER_98765"
+    (case_dir / "evidence.md").write_text(unique_evidence)
+
+    db_path = str(tmp_path / "test.sqlite3")
+    runner = ExperimentRunner(db_path=db_path, repository_path=repo_dir)
+    runner.CASE_DIR = repo_dir / "cases"
+
+    captured_requests = []
+
+    class CapturingReviewer:
+        name = "capturing"
+        def review(self, request):
+            captured_requests.append(request)
+            from benchmark.reviewer import ReviewResult
+            return ReviewResult(raw_review="OK")
+
+    config = ExperimentConfig(run_name="ev-run", provider="mock")
+    runner.run_experiment(CapturingReviewer(), config, case_ids=["01"])
+
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req.evidence_content == unique_evidence
+
+    # Also test Greptile payload inclusion
+    from benchmark.real_reviewers import GreptileReviewer, ReviewerConfig
+    import os
+    os.environ["GREPTILE_API_KEY"] = "dummy-key"
+    os.environ["GREPTILE_REPOSITORY"] = "org/repo"
+    os.environ["GREPTILE_BRANCH"] = "main"
+    os.environ["GITHUB_TOKEN"] = "dummy-token"
+
+    greptile = GreptileReviewer(ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY"))
+    _, _, payload = greptile._build_request_payload(req)
+    messages = payload.get("messages", [])
+    content = messages[0]["content"] if messages else ""
+    assert unique_evidence in content
+
+
 def test_apply_patch_primary_exception_with_cleanup_failure(tmp_path):
     """Test that primary exception is raised and cleanup failure error is added as a note."""
     repo_dir = tmp_path / "repo"

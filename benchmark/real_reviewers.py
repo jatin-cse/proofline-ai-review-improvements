@@ -674,6 +674,9 @@ class GreptileReviewer(BaseRealReviewer):
             f"{request.context_condition}."
         )
 
+        if request.evidence_content:
+            query_text += f"\n\nAdditional Case Evidence:\n{request.evidence_content}"
+
         base_commit = (request.base_commit or "unknown")[:7]
         head_commit = (request.head_commit or "unknown")[:7]
         uuid_part = (request.attempt_uuid or "").strip()

@@ -220,10 +220,25 @@ class GradingEngine:
         return None
 
     def _findings_similar(self, rf: ReviewerFinding, ef: ExpectedFinding | ReviewerFinding) -> bool:
-        """Check if two findings are similar (simple text matching)."""
-        # Simple keyword-based matching - can be enhanced with semantic similarity
+        """Check if two findings are similar (simple text matching with semantic polarity check)."""
         rf_text = f"{rf.title} {rf.description}".lower()
         ef_text = f"{ef.title} {ef.description}".lower()
+
+        # Check for opposite polarity / negation mismatch
+        negation_terms = {"not", "fails", "fail", "missing", "without", "incorrect", "wrong", "no", "never", "broken", "skip", "skips"}
+        success_terms = {"correct", "properly", "valid", "successfully", "ensures", "works", "good", "right"}
+
+        rf_tokens = set(rf_text.split())
+        ef_tokens = set(ef_text.split())
+
+        rf_has_negation = bool(rf_tokens & negation_terms)
+        ef_has_negation = bool(ef_tokens & negation_terms)
+        rf_has_success = bool(rf_tokens & success_terms)
+        ef_has_success = bool(ef_tokens & success_terms)
+
+        # If one claims failure/absence/bug and the other claims success/correctness, they are opposite polarity
+        if (rf_has_negation and ef_has_success) or (ef_has_negation and rf_has_success):
+            return False
 
         # Check for significant keyword overlap
         rf_words = set(rf_text.split())
@@ -361,28 +376,69 @@ def create_answer_key_template(output_path: str | Path, force: bool = False):
 
 
 def extract_findings_from_attempt(attempt: dict | Any) -> list[ReviewerFinding]:
-    """Extract reviewer findings from raw review text."""
+    """Extract reviewer findings from raw review text supporting multiline continuation lines and nested bullets."""
     if hasattr(attempt, "keys"):
         att_dict = dict(attempt)
     else:
         att_dict = attempt
     raw_review = att_dict.get("raw_review") or ""
     findings = []
-    lines = [line.strip() for line in raw_review.splitlines() if line.strip()]
-    for idx, line in enumerate(lines):
-        if line.startswith(("-", "*", "•", "1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.", "Finding", "Issue", "Bug")):
-            findings.append(
-                ReviewerFinding(
-                    provider=att_dict.get("provider", "unknown"),
-                    case_id=att_dict.get("case_id", "01"),
-                    attempt_id=att_dict.get("id", 1),
-                    raw_text=line,
-                    title=line[:80],
-                    description=line,
-                    severity="medium",
+
+    lines = raw_review.splitlines()
+    current_finding_lines = []
+
+    marker_prefixes = ("-", "*", "•", "1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.", "finding", "issue", "bug")
+
+    def flush_current():
+        if current_finding_lines:
+            full_text = "\n".join(current_finding_lines).strip()
+            if full_text:
+                first_line = current_finding_lines[0].strip()
+                findings.append(
+                    ReviewerFinding(
+                        provider=att_dict.get("provider", "unknown"),
+                        case_id=att_dict.get("case_id", "01"),
+                        attempt_id=att_dict.get("id", 1),
+                        raw_text=full_text,
+                        title=first_line[:80],
+                        description=full_text,
+                        severity="medium",
+                    )
                 )
-            )
-    if not findings and raw_review:
+            current_finding_lines.clear()
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        lower_stripped = stripped.lower()
+        is_marker = False
+        for prefix in marker_prefixes:
+            if lower_stripped.startswith(prefix) and (len(stripped) == len(prefix) or not stripped[len(prefix)].isalnum()):
+                is_marker = True
+                break
+
+        if is_marker and (line.startswith(" ") or line.startswith("\t")):
+            # Nested bullet or sub-item: treat as continuation of current finding
+            if current_finding_lines:
+                current_finding_lines.append(line)
+            else:
+                current_finding_lines.append(line)
+        elif is_marker:
+            # Top-level new finding
+            flush_current()
+            current_finding_lines.append(line)
+        else:
+            # Non-marker line (continuation)
+            if current_finding_lines:
+                current_finding_lines.append(line)
+            else:
+                current_finding_lines.append(line)
+
+    flush_current()
+
+    if not findings and raw_review.strip():
         findings.append(
             ReviewerFinding(
                 provider=att_dict.get("provider", "unknown"),

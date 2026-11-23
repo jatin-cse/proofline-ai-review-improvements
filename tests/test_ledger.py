@@ -616,6 +616,60 @@ def test_migration_missing_status_check_with_fk(tmp_path):
     conn.close()
 
 
+def test_migration_legacy_parent_child_retry_rows_on_delete_restrict(tmp_path):
+    """Dedicated regression test for Greptile finding #3: parent-child retry rows with ON DELETE RESTRICT during schema reconstruction."""
+    db_path = tmp_path / "legacy_parent_child.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            attempt_kind TEXT NOT NULL DEFAULT 'initial',
+            parent_attempt_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'queued'
+            -- Missing foreign keys and CHECK constraints, requiring table reconstruction
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Run 1');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, attempt_kind, parent_attempt_id, status)
+        VALUES (1, 1, 'mock', '01', 'key-parent', 'initial', NULL, 'completed');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, attempt_kind, parent_attempt_id, status)
+        VALUES (2, 1, 'mock', '01', 'key-child', 'retry', 1, 'queued');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    # Run initialize_database which triggers reconstruction due to missing foreign keys / CHECK constraints
+    initialize_database(conn)
+
+    # Verify both parent and child survive, parent_attempt_id is correct, and foreign keys have ON DELETE RESTRICT
+    parent = conn.execute("SELECT * FROM benchmark_attempts WHERE id = 1").fetchone()
+    child = conn.execute("SELECT * FROM benchmark_attempts WHERE id = 2").fetchone()
+
+    assert parent is not None
+    assert child is not None
+    assert child["parent_attempt_id"] == 1
+    assert parent["attempt_kind"] == "initial"
+    assert child["attempt_kind"] == "retry"
+
+    # PRAGMA foreign_key_check should report no violations
+    fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    assert len(fk_violations) == 0
+
+    # Test that ON DELETE RESTRICT blocks deleting parent while child exists
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("DELETE FROM benchmark_attempts WHERE id = 1")
+        conn.commit()
+
+    conn.close()
+
+
 def test_concurrent_claims_exactly_one_succeeds(db):
     """Test item 4: Exactly one successful concurrent claim."""
     run_id = create_test_run(db)

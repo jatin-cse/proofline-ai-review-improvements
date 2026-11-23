@@ -267,12 +267,20 @@ class ExperimentRunner:
         context_condition: str = "code_only",
     ) -> int:
         """Run a single case through the reviewer."""
+        evidence_content = None
+        if case_info.evidence_path and case_info.evidence_path.exists():
+            try:
+                evidence_content = case_info.evidence_path.read_text(encoding="utf-8")
+            except Exception:
+                evidence_content = None
+
         request = ReviewRequest(
             case_id=case_info.case_id,
-            repository_path=".",
+            repository_path=str(self.repository_path),
             base_commit=base_commit,
             head_commit=head_commit,
             context_condition=context_condition,
+            evidence_content=evidence_content,
         )
 
         attempt_id = run_review(
