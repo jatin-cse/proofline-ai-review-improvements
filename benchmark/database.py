@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS benchmark_attempts (
     raw_review TEXT,
     error_message TEXT,
     external_review_url TEXT,
+    attempt_uuid TEXT,
 
     FOREIGN KEY (run_id)
         REFERENCES benchmark_runs(id)
@@ -186,6 +187,7 @@ def initialize_database(connection):
             "raw_review": "TEXT",
             "error_message": "TEXT",
             "external_review_url": "TEXT",
+            "attempt_uuid": "TEXT",
         }
 
         for col_name, col_def in required_columns.items():
@@ -275,6 +277,7 @@ def initialize_database(connection):
                         raw_review TEXT,
                         error_message TEXT,
                         external_review_url TEXT,
+                        attempt_uuid TEXT,
                         FOREIGN KEY (run_id)
                             REFERENCES benchmark_runs(id)
                             ON DELETE RESTRICT,
@@ -298,7 +301,7 @@ def initialize_database(connection):
                     "settings_json", "result_metadata_json", "worker_id",
                     "lease_generation", "lease_expires_at", "created_at",
                     "started_at", "finished_at", "raw_review", "error_message",
-                    "external_review_url"
+                    "external_review_url", "attempt_uuid"
                 ]
                 transfer_cols = [c for c in new_table_cols if c in existing_cols_set]
                 transfer_cols_str = ", ".join(transfer_cols)

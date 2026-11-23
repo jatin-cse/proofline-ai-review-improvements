@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import uuid
 
 from benchmark.reviewer import json_default
 
@@ -11,6 +12,15 @@ ALLOWED_TRANSITIONS = {
     "running": {"completed", "failed", "interrupted", "quota_limited"},
     "interrupted": {"running", "failed", "quota_limited"},
 }
+
+
+def _norm_param(val):
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s else None
+    return val
 
 
 def create_run(connection, name, config=None, notes=None):
@@ -90,7 +100,13 @@ def create_attempt(
     if not idempotency_key or not idempotency_key.strip():
         raise ValueError("Idempotency key cannot be empty.")
 
-    settings_json = json.dumps(settings or {}, sort_keys=True, default=json_default)
+    settings = dict(settings or {})
+    if model is not None:
+        settings["_requested_model"] = model
+    if plan is not None:
+        settings["_requested_plan"] = plan
+
+    settings_json = json.dumps(settings, sort_keys=True, default=json_default)
 
     try:
         with connection:
@@ -118,22 +134,23 @@ def create_attempt(
                         "case, and context condition."
                     )
 
+            attempt_uuid = str(uuid.uuid4())
             cursor = connection.execute(
                 """
                 INSERT INTO benchmark_attempts (
                     run_id, provider, case_id, context_condition,
                     base_commit, head_commit, attempt_kind,
                     parent_attempt_id, idempotency_key, trigger_type,
-                    model, plan, settings_json
+                    model, plan, settings_json, attempt_uuid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id, provider, case_id,
                     context_condition, base_commit, head_commit,
                     attempt_kind, parent_attempt_id,
                     idempotency_key, trigger_type,
-                    model, plan, settings_json,
+                    model, plan, settings_json, attempt_uuid,
                 ),
             )
             return cursor.lastrowid
@@ -143,7 +160,7 @@ def create_attempt(
         existing = connection.execute(
             """
             SELECT id, provider, case_id, context_condition, base_commit, head_commit,
-                   attempt_kind, parent_attempt_id, trigger_type, model, plan, settings_json
+                   attempt_kind, parent_attempt_id, trigger_type, model, plan, settings_json, attempt_uuid
             FROM benchmark_attempts
             WHERE run_id = ? AND idempotency_key = ?
             """,
@@ -160,20 +177,28 @@ def create_attempt(
             except Exception:
                 new_settings = {}
 
+            req_existing_model = existing_settings.get("_requested_model")
+            req_existing_plan = existing_settings.get("_requested_plan")
+
+            existing_settings.pop("_requested_model", None)
+            existing_settings.pop("_requested_plan", None)
+            new_settings.pop("_requested_model", None)
+            new_settings.pop("_requested_plan", None)
+
             norm_existing_settings = json.dumps(existing_settings, sort_keys=True, default=json_default)
             norm_new_settings = json.dumps(new_settings, sort_keys=True, default=json_default)
 
             if (
-                existing["provider"] != provider
-                or existing["case_id"] != case_id
-                or existing["context_condition"] != context_condition
-                or existing["base_commit"] != base_commit
-                or existing["head_commit"] != head_commit
+                _norm_param(existing["provider"]) != _norm_param(provider)
+                or _norm_param(existing["case_id"]) != _norm_param(case_id)
+                or _norm_param(existing["context_condition"]) != _norm_param(context_condition)
+                or _norm_param(existing["base_commit"]) != _norm_param(base_commit)
+                or _norm_param(existing["head_commit"]) != _norm_param(head_commit)
                 or existing["attempt_kind"] != attempt_kind
                 or existing["parent_attempt_id"] != parent_attempt_id
-                or existing["trigger_type"] != trigger_type
-                or (model is not None and existing["model"] is not None and existing["model"] != model)
-                or (plan is not None and existing["plan"] is not None and existing["plan"] != plan)
+                or _norm_param(existing["trigger_type"]) != _norm_param(trigger_type)
+                or _norm_param(req_existing_model) != _norm_param(model)
+                or _norm_param(req_existing_plan) != _norm_param(plan)
                 or norm_existing_settings != norm_new_settings
             ):
                 raise ValueError(

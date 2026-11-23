@@ -400,6 +400,67 @@ def test_idempotency_identical_parameters_returns_existing_id(db):
     assert id1 == id2
 
 
+@pytest.mark.parametrize(
+    "initial_kwargs,replay_kwargs",
+    [
+        ({"model": None}, {"model": "gpt-4"}),
+        ({"model": "claude-3"}, {"model": None}),
+        ({"model": "claude-3"}, {"model": "gpt-4"}),
+        ({"plan": None}, {"plan": "chain-of-thought"}),
+        ({"plan": "chain-of-thought"}, {"plan": None}),
+        ({"plan": "chain-of-thought"}, {"plan": "few-shot"}),
+    ],
+)
+def test_idempotency_collision_rejects_model_plan_drift(db, initial_kwargs, replay_kwargs):
+    run_id = create_test_run(db)
+    create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="drift-key",
+        **initial_kwargs,
+    )
+
+    with pytest.raises(ValueError, match="Idempotency key collision"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="test-provider",
+            case_id="01",
+            idempotency_key="drift-key",
+            **replay_kwargs,
+        )
+
+
+@pytest.mark.parametrize(
+    "initial_kwargs,replay_kwargs",
+    [
+        ({"model": None, "plan": None}, {"model": None, "plan": None}),
+        ({"model": "claude-3", "plan": "cot"}, {"model": "claude-3", "plan": "cot"}),
+    ],
+)
+def test_idempotency_identical_model_plan_accepted(db, initial_kwargs, replay_kwargs):
+    run_id = create_test_run(db)
+    id1 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="identical-key",
+        **initial_kwargs,
+    )
+    id2 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="test-provider",
+        case_id="01",
+        idempotency_key="identical-key",
+        **replay_kwargs,
+    )
+    assert id1 == id2
+
+
 def test_repeating_terminal_status_preserves_finished_at_and_error(db):
     run_id = create_test_run(db)
     attempt_id = create_test_attempt(db, run_id)
