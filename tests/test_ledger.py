@@ -14,6 +14,7 @@ from benchmark.ledger import (
     claim_attempt,
     renew_lease,
     recover_expired_attempts,
+    update_run_status,
 )
 
 
@@ -185,9 +186,53 @@ def test_coverage_counts_completed_and_failed_attempts(db):
     assert len(coverage) == 1
     assert coverage[0]["provider"] == "test-provider"
     assert coverage[0]["case_id"] == "01"
+    assert coverage[0]["context_condition"] == "code_only"
     assert coverage[0]["total_attempts"] == 2
     assert coverage[0]["completed"] == 1
     assert coverage[0]["failed"] == 1
+
+
+def test_coverage_does_not_mix_different_context_conditions(db):
+    from benchmark.ledger import get_coverage, get_coverage_matrix
+
+    run_id_1 = create_run(db, "Run Code Only", config={"context_condition": "code_only"})
+    run_id_2 = create_run(db, "Run Evidence", config={"context_condition": "evidence"})
+
+    # Attempt with code_only condition in run 1
+    create_attempt(
+        db,
+        run_id=run_id_1,
+        provider="test-provider",
+        case_id="01",
+        context_condition="code_only",
+        idempotency_key="key-code-only",
+    )
+
+    # Attempt with evidence condition for the same provider and case in run 2
+    create_attempt(
+        db,
+        run_id=run_id_2,
+        provider="test-provider",
+        case_id="01",
+        context_condition="evidence",
+        idempotency_key="key-evidence",
+    )
+
+    coverage1 = get_coverage(db, run_id_1)
+    assert len(coverage1) == 1
+    assert coverage1[0]["context_condition"] == "code_only"
+
+    coverage2 = get_coverage(db, run_id_2)
+    assert len(coverage2) == 1
+    assert coverage2[0]["context_condition"] == "evidence"
+
+    matrix1 = get_coverage_matrix(db, run_id_1)
+    assert len(matrix1) == 8
+    assert all(r["context_condition"] == "code_only" for r in matrix1)
+
+    matrix2 = get_coverage_matrix(db, run_id_2)
+    assert len(matrix2) == 8
+    assert all(r["context_condition"] == "evidence" for r in matrix2)
 
 
 def test_coverage_does_not_mix_different_providers(db):
@@ -341,7 +386,6 @@ def test_coverage_matrix_counts_explicitly_unattempted_attempts(db):
     [
         {"provider": "other-provider"},
         {"case_id": "02"},
-        {"context_condition": "other-condition"},
         {"base_commit": "other-base"},
         {"head_commit": "other-head"},
     ],
@@ -497,7 +541,7 @@ def test_changing_terminal_status_to_another_is_rejected(db):
 # --- New Worker Lease & Safe Recovery Tests ---
 
 def test_schema_migration_and_idempotent_init(tmp_path):
-    """Test items 1 & 2: Schema migration adds new columns and initialization is idempotent."""
+    """Test items 1 & 2: Schema migration adds new columns, preserves legacy running lease state, and initialization is idempotent."""
     db_path = tmp_path / "legacy.sqlite3"
     # Create legacy table without new columns
     legacy_conn = sqlite3.connect(db_path)
@@ -509,17 +553,19 @@ def test_schema_migration_and_idempotent_init(tmp_path):
             provider TEXT,
             case_id TEXT,
             idempotency_key TEXT,
-            status TEXT DEFAULT 'queued'
+            status TEXT DEFAULT 'queued',
+            lease_generation INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at TEXT
         );
         INSERT INTO benchmark_runs (id, name) VALUES (1, 'Legacy Run');
-        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status)
-        VALUES (1, 1, 'mock', '01', 'key-1', 'running');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status, lease_generation, lease_expires_at)
+        VALUES (1, 1, 'mock', '01', 'key-1', 'running', 4, NULL);
     """)
     legacy_conn.close()
 
     # Now run initialize_database on the legacy DB
     conn = connect_database(db_path)
-    initialize_database(conn) # Idempotent second call
+    initialize_database(conn)
 
     # Verify columns exist
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(benchmark_attempts)").fetchall()}
@@ -527,10 +573,92 @@ def test_schema_migration_and_idempotent_init(tmp_path):
     assert "lease_generation" in cols
     assert "lease_expires_at" in cols
 
-    # Verify legacy running row got grace lease
+    # Verify legacy running row keeps its lease_generation and NULL expiry after initialization
     row = conn.execute("SELECT lease_expires_at, lease_generation FROM benchmark_attempts WHERE id = 1").fetchone()
-    assert row["lease_expires_at"] is not None
-    assert row["lease_generation"] >= 1
+    assert row["lease_expires_at"] is None
+    assert row["lease_generation"] == 4
+
+    # Repeat initialization and confirm both values remain unchanged (idempotent)
+    initialize_database(conn)
+    row = conn.execute("SELECT lease_expires_at, lease_generation FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["lease_expires_at"] is None
+    assert row["lease_generation"] == 4
+    conn.close()
+
+
+def test_legacy_running_null_expiry_recovered_after_init(tmp_path):
+    """Finding #6: init preserves a legacy running/NULL-expiry attempt; recovery then interrupts it and bumps generation."""
+    db_path = tmp_path / "legacy_running_null.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT,
+            status TEXT DEFAULT 'queued',
+            lease_generation INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at TEXT
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Legacy Run');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status, lease_generation, lease_expires_at)
+        VALUES (1, 1, 'mock', '01', 'key-1', 'running', 0, NULL);
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    initialize_database(conn)
+
+    # Initialization must not alter the legacy running attempt
+    row = conn.execute("SELECT status, worker_id, lease_generation, lease_expires_at FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["status"] == "running"
+    assert row["lease_generation"] == 0
+    assert row["lease_expires_at"] is None
+
+    # Existing recovery treats NULL expiry as expired: interrupts and increments generation
+    recovered = recover_expired_attempts(conn, 1)
+    assert recovered == 1
+    row = conn.execute("SELECT status, worker_id, lease_generation FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["status"] == "interrupted"
+    assert row["worker_id"] is None
+    assert row["lease_generation"] == 1
+    conn.close()
+
+
+def test_running_future_lease_unchanged_by_repeated_init(tmp_path):
+    """Finding #6: a running attempt with a future lease expiry and generation 3 is untouched by repeated initialization."""
+    db_path = tmp_path / "running_future_lease.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT,
+            status TEXT DEFAULT 'queued',
+            worker_id TEXT,
+            lease_generation INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at TEXT
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Legacy Run');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status, worker_id, lease_generation, lease_expires_at)
+        VALUES (1, 1, 'mock', '01', 'key-1', 'running', 'worker-1', 3, '2999-01-01T00:00:00Z');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+    initialize_database(conn)
+    initialize_database(conn)
+
+    row = conn.execute("SELECT status, worker_id, lease_generation, lease_expires_at FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert row["status"] == "running"
+    assert row["worker_id"] == "worker-1"
+    assert row["lease_generation"] == 3
+    assert row["lease_expires_at"] == "2999-01-01T00:00:00Z"
     conn.close()
 
 
@@ -667,7 +795,169 @@ def test_migration_legacy_parent_child_retry_rows_on_delete_restrict(tmp_path):
         conn.execute("DELETE FROM benchmark_attempts WHERE id = 1")
         conn.commit()
 
-    conn.close()
+
+# --- Run-Level Context Condition Invariant Tests (Finding #17) ---
+
+def test_run_context_condition_enforced_matching_config(db):
+    run_id = create_run(db, "Config Run", config={"context_condition": "evidence"})
+    attempt_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="evidence",
+        idempotency_key="key-1",
+    )
+    assert attempt_id is not None
+    attempt = get_attempt(db, attempt_id)
+    assert attempt["context_condition"] == "evidence"
+
+
+def test_run_context_condition_rejected_conflicting_config(db):
+    run_id = create_run(db, "Config Run", config={"context_condition": "evidence"})
+    with pytest.raises(ValueError, match="conflicts with run configuration context condition"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="mock",
+            case_id="01",
+            context_condition="code_only",
+            idempotency_key="key-1",
+        )
+    # Verify no partial attempt was inserted
+    attempts = db.execute("SELECT * FROM benchmark_attempts WHERE run_id = ?", (run_id,)).fetchall()
+    assert len(attempts) == 0
+
+
+def test_run_context_condition_second_attempt_matching_succeeds(db):
+    run_id = create_test_run(db) # legacy/unconfigured config
+    id1 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="code_only",
+        idempotency_key="key-1",
+    )
+    id2 = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="02",
+        context_condition="code_only",
+        idempotency_key="key-2",
+    )
+    assert id1 != id2
+    attempts = db.execute("SELECT * FROM benchmark_attempts WHERE run_id = ?", (run_id,)).fetchall()
+    assert len(attempts) == 2
+
+
+def test_run_context_condition_second_attempt_conflicting_rejected(db):
+    run_id = create_test_run(db)
+    create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="code_only",
+        idempotency_key="key-1",
+    )
+    with pytest.raises(ValueError, match="conflicts with established run context condition"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="mock",
+            case_id="02",
+            context_condition="evidence",
+            idempotency_key="key-2",
+        )
+    attempts = db.execute("SELECT * FROM benchmark_attempts WHERE run_id = ?", (run_id,)).fetchall()
+    assert len(attempts) == 1
+
+
+def test_legacy_run_accepts_first_attempt(db):
+    run_id = create_run(db, "Legacy Run", config={})
+    attempt_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="evidence",
+        idempotency_key="key-1",
+    )
+    assert attempt_id is not None
+    attempt = get_attempt(db, attempt_id)
+    assert attempt["context_condition"] == "evidence"
+
+
+def test_legacy_run_subsequent_attempt_must_match(db):
+    run_id = create_run(db, "Legacy Run", config={})
+    create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="evidence",
+        idempotency_key="key-1",
+    )
+    with pytest.raises(ValueError, match="conflicts with established run context condition"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="mock",
+            case_id="02",
+            context_condition="code_only",
+            idempotency_key="key-2",
+        )
+
+
+def test_retry_with_mismatched_parent_rejected(db):
+    run_id = create_test_run(db)
+    parent_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="code_only",
+        idempotency_key="key-1",
+    )
+    with pytest.raises(ValueError, match="conflicts with established run context condition"):
+        create_attempt(
+            db,
+            run_id=run_id,
+            provider="mock",
+            case_id="01",
+            context_condition="evidence",
+            idempotency_key="key-retry",
+            attempt_kind="retry",
+            parent_attempt_id=parent_id,
+        )
+
+
+def test_retry_with_correct_parent_succeeds(db):
+    run_id = create_test_run(db)
+    parent_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="code_only",
+        idempotency_key="key-1",
+    )
+    retry_id = create_attempt(
+        db,
+        run_id=run_id,
+        provider="mock",
+        case_id="01",
+        context_condition="code_only",
+        idempotency_key="key-retry",
+        attempt_kind="retry",
+        parent_attempt_id=parent_id,
+    )
+    assert retry_id is not None
+    retry = get_attempt(db, retry_id)
+    assert retry["parent_attempt_id"] == parent_id
+    assert retry["context_condition"] == "code_only"
 
 
 def test_concurrent_claims_exactly_one_succeeds(db):
@@ -765,6 +1055,7 @@ def test_claim_interrupted_attempt_clears_stale_outputs(db):
         attempt_id,
         "interrupted",
         raw_review="Stale review text",
+        error_message="Stale error message",
         external_review_url="https://example.com/stale",
         worker_id="worker-1",
         lease_generation=claim_res[1],
@@ -773,6 +1064,7 @@ def test_claim_interrupted_attempt_clears_stale_outputs(db):
     attempt_before = get_attempt(db, attempt_id)
     assert attempt_before["status"] == "interrupted"
     assert attempt_before["raw_review"] == "Stale review text"
+    assert attempt_before["error_message"] == "Stale error message"
     assert attempt_before["external_review_url"] == "https://example.com/stale"
     assert attempt_before["finished_at"] is not None
 
@@ -784,8 +1076,31 @@ def test_claim_interrupted_attempt_clears_stale_outputs(db):
     assert attempt_after["status"] == "running"
     assert attempt_after["worker_id"] == "worker-2"
     assert attempt_after["raw_review"] is None
+    assert attempt_after["error_message"] is None
     assert attempt_after["external_review_url"] is None
     assert attempt_after["finished_at"] is None
+
+
+def test_completion_clears_old_error(db):
+    """Verify that completing an attempt clears any old error message."""
+    run_id = create_test_run(db)
+    attempt_id = create_test_attempt(db, run_id)
+    c = claim_attempt(db, attempt_id, "worker-1")
+
+    update_attempt_status(
+        db, attempt_id, "running", error_message="OLD FAILURE",
+        worker_id="worker-1", lease_generation=c[1]
+    )
+
+    success = update_attempt_status(
+        db, attempt_id, "completed", raw_review="LGTM",
+        worker_id="worker-1", lease_generation=c[1]
+    )
+    assert success is True
+
+    attempt = get_attempt(db, attempt_id)
+    assert attempt["status"] == "completed"
+    assert attempt["error_message"] is None
 
 
 def test_null_worker_id_recovery_behavior(db):
@@ -1523,3 +1838,99 @@ def test_same_idempotency_key_allowed_in_different_runs(db):
     create_attempt(db, run_id=run_a, provider="prov", case_id="01", idempotency_key="shared-key")
     id_b = create_attempt(db, run_id=run_b, provider="prov", case_id="01", idempotency_key="shared-key")
     assert id_b is not None
+
+
+def test_initialize_database_rollback_on_failure(tmp_path):
+    """Test initialize_database rollback on failure leaves original schema and data unchanged."""
+    db_path = tmp_path / "rollback_test.sqlite3"
+    legacy_conn = sqlite3.connect(db_path)
+    legacy_conn.executescript("""
+        CREATE TABLE benchmark_runs (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE benchmark_attempts (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER,
+            provider TEXT,
+            case_id TEXT,
+            idempotency_key TEXT,
+            status TEXT DEFAULT 'queued'
+        );
+        INSERT INTO benchmark_runs (id, name) VALUES (1, 'Initial Run');
+        INSERT INTO benchmark_attempts (id, run_id, provider, case_id, idempotency_key, status)
+        VALUES (1, 1, 'mock', '01', 'key-initial', 'queued');
+    """)
+    legacy_conn.close()
+
+    conn = connect_database(db_path)
+
+    original_schema = conn.execute(
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    ).fetchall()
+
+    class ConnectionProxy:
+        def __init__(self, conn):
+            self._conn = conn
+            self.executed_schema_statements = []
+        def execute(self, sql, *args, **kwargs):
+            sql_str = str(sql).strip()
+            # Identify SCHEMA statements from benchmark.database.SCHEMA
+            is_schema_stmt = (
+                "CREATE TABLE IF NOT EXISTS benchmark_runs" in sql_str
+                or "CREATE TABLE IF NOT EXISTS benchmark_attempts" in sql_str
+                or "CREATE INDEX IF NOT EXISTS idx_attempts_run_provider_case" in sql_str
+                or "CREATE INDEX IF NOT EXISTS idx_attempts_status" in sql_str
+                or "CREATE INDEX IF NOT EXISTS idx_attempts_parent" in sql_str
+            )
+            if is_schema_stmt:
+                if len(self.executed_schema_statements) == 1:
+                    # Inject failure immediately before executing the second SCHEMA statement
+                    raise RuntimeError("Injected SCHEMA statement execution failure!")
+                res = self._conn.execute(sql, *args, **kwargs)
+                self.executed_schema_statements.append(sql_str)
+                return res
+            return self._conn.execute(sql, *args, **kwargs)
+        def executescript(self, sql):
+            return self._conn.executescript(sql)
+        def commit(self):
+            return self._conn.commit()
+        def rollback(self):
+            return self._conn.rollback()
+        def cursor(self):
+            return self._conn.cursor()
+        def close(self):
+            return self._conn.close()
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    proxy_conn = ConnectionProxy(conn)
+
+    with pytest.raises(RuntimeError, match="Injected SCHEMA statement execution failure!"):
+        initialize_database(proxy_conn)
+
+    # Assert exactly one SCHEMA statement executed successfully before failure
+    assert len(proxy_conn.executed_schema_statements) == 1
+
+    current_schema = conn.execute(
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    ).fetchall()
+    assert current_schema == original_schema
+
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(benchmark_attempts)").fetchall()}
+    assert "worker_id" not in cols
+    assert "lease_generation" not in cols
+
+    fk_list = conn.execute("PRAGMA foreign_key_list(benchmark_attempts)").fetchall()
+    assert len(fk_list) == 0
+
+    run_row = conn.execute("SELECT name FROM benchmark_runs WHERE id = 1").fetchone()
+    assert run_row["name"] == "Initial Run"
+
+    att_row = conn.execute("SELECT idempotency_key FROM benchmark_attempts WHERE id = 1").fetchone()
+    assert att_row["idempotency_key"] == "key-initial"
+
+    tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "benchmark_attempts_new" not in tables
+
+    initialize_database(conn)
+    new_run = create_run(conn, "Usable Post-Rollback Run")
+    assert new_run > 0
+    conn.close()

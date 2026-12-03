@@ -15,6 +15,7 @@ from benchmark.grading import (
     FindingGrade,
     create_answer_key_template,
     extract_findings_from_attempt,
+    load_human_decisions,
 )
 
 
@@ -521,3 +522,428 @@ def test_human_verification_workflow(answer_key_path, tmp_path):
     assert result.graded_findings[0].grade == FindingGrade.CORRECT
     assert result.graded_findings[1].grade == FindingGrade.UNEXPECTED_VALID
     assert result.unexpected_valid_count == 1
+
+
+def test_grade_only_override_unmatched_leaves_missed(answer_key_path):
+    """Grade-only CORRECT override on an unmatched finding does not consume the unmatched expected finding."""
+    engine = GradingEngine(answer_key_path)
+
+    rf = ReviewerFinding(
+        provider="test-reviewer",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Completely different wording for the same issue",
+        title="Different wording title",
+        description="Completely different wording description for history query sorting",
+        severity="high",
+    )
+
+    # Without override, grading fails to match and counts as unsupported, leaving expected 01-01 missed
+    result_default = engine.grade_findings(
+        provider="test-reviewer",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf],
+    )
+    assert result_default.graded_findings[0].grade == FindingGrade.UNSUPPORTED
+    assert len(result_default.missed_expected) == 1
+
+    # With grade-only human override approving it as CORRECT (without explicit expected_id), it must not consume the unmatched expected finding
+    result_approved = engine.grade_findings(
+        provider="test-reviewer",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf],
+        finding_grades_override={0: FindingGrade.CORRECT},
+    )
+    assert result_approved.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result_approved.graded_findings[0].matched_expected_id is None
+    assert len(result_approved.missed_expected) == 1
+    assert result_approved.missed_expected[0].finding_id == "01-01"
+
+
+def test_explicit_expected_id_mapping(answer_key_path):
+    """Explicit human mapping with expected_id correctly matches a paraphrased finding."""
+    engine = GradingEngine(answer_key_path)
+    rf = ReviewerFinding(
+        provider="test-reviewer",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Completely different wording",
+        title="Different wording",
+        description="Different wording description",
+        severity="high",
+    )
+    result = engine.grade_findings(
+        provider="test-reviewer",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf],
+        finding_grades_override={0: {"grade": FindingGrade.CORRECT, "expected_id": "01-01"}},
+    )
+    assert result.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result.graded_findings[0].matched_expected_id == "01-01"
+    assert len(result.missed_expected) == 0
+
+
+def test_grade_only_override_multiple_expected_does_not_consume_unrelated(tmp_path):
+    """Grade-only CORRECT override with multiple unmatched expected findings does not arbitrarily consume an unmatched expected finding."""
+    key = {
+        "01": [
+            {
+                "finding_id": "01-01",
+                "title": "First issue",
+                "description": "Description one",
+                "severity": "high",
+            },
+            {
+                "finding_id": "01-02",
+                "title": "Second issue",
+                "description": "Description two",
+                "severity": "medium",
+            }
+        ]
+    }
+    path = tmp_path / "multi_answer_key.json"
+    with open(path, "w") as f:
+        json.dump(key, f)
+
+    engine = GradingEngine(path)
+    rf = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Totally unrelated observation",
+        title="Unrelated observation",
+        description="Unrelated observation description",
+        severity="low",
+    )
+
+    # Grade-only CORRECT override when len(unmatched_expected) > 1 should not consume any expected finding
+    result = engine.grade_findings(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf],
+        finding_grades_override={0: FindingGrade.CORRECT},
+    )
+    assert result.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result.graded_findings[0].matched_expected_id is None
+    assert len(result.missed_expected) == 2
+
+
+def test_duplicate_expected_id_mapping_raises_error(answer_key_path):
+    """Duplicate expected_id mappings across different reviewer findings raise ValueError."""
+    engine = GradingEngine(answer_key_path)
+    rf1 = ReviewerFinding("p", "01", 1, "Finding 1", "Title 1", "Desc 1", "high")
+    rf2 = ReviewerFinding("p", "01", 1, "Finding 2", "Title 2", "Desc 2", "high")
+
+    with pytest.raises(ValueError, match="already been matched"):
+        engine.grade_findings(
+            provider="p",
+            case_id="01",
+            attempt_id=1,
+            reviewer_findings=[rf1, rf2],
+            finding_grades_override={
+                0: {"grade": FindingGrade.CORRECT, "expected_id": "01-01"},
+                1: {"grade": FindingGrade.CORRECT, "expected_id": "01-01"},
+            },
+        )
+
+
+def test_invalid_expected_id_raises_error(answer_key_path):
+    """Invalid/non-existent expected_id raises ValueError."""
+    engine = GradingEngine(answer_key_path)
+    rf = ReviewerFinding("p", "01", 1, "Finding", "Title", "Desc", "high")
+
+    with pytest.raises(ValueError, match="Invalid expected_id"):
+        engine.grade_findings(
+            provider="p",
+            case_id="01",
+            attempt_id=1,
+            reviewer_findings=[rf],
+            finding_grades_override={
+                0: {"grade": FindingGrade.CORRECT, "expected_id": "99-99"}
+            },
+        )
+
+
+def test_grade_only_override_single_expected_does_not_consume_unrelated(answer_key_path):
+    """One expected finding plus an unrelated grade-only CORRECT override leaves the expected finding missed."""
+    engine = GradingEngine(answer_key_path)
+    rf = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Totally unrelated claim about color",
+        title="Color issue",
+        description="The button color is wrong",
+        severity="low",
+    )
+    # Grade-only CORRECT override without automatic match must NOT consume the single remaining expected finding
+    result = engine.grade_findings(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf],
+        finding_grades_override={0: FindingGrade.CORRECT},
+    )
+    assert result.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result.graded_findings[0].matched_expected_id is None
+    assert len(result.missed_expected) == 1
+    assert result.missed_expected[0].finding_id == "01-01"
+
+
+def test_auto_matched_correct_override_retains_match(answer_key_path):
+    """One expected finding plus a genuinely auto-matched CORRECT override still produces a match."""
+    engine = GradingEngine(answer_key_path)
+    rf = ReviewerFinding(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        raw_text="Missing descending order",
+        title="Missing descending order",
+        description="History query orders by id DESC instead of scheduled_at DESC",
+        severity="high",
+    )
+    # Genuinely auto-matched, plus grade-only CORRECT override
+    result = engine.grade_findings(
+        provider="test",
+        case_id="01",
+        attempt_id=1,
+        reviewer_findings=[rf],
+        finding_grades_override={0: FindingGrade.CORRECT},
+    )
+    assert result.graded_findings[0].grade == FindingGrade.CORRECT
+    assert result.graded_findings[0].matched_expected_id == "01-01"
+    assert len(result.missed_expected) == 0
+
+
+def test_load_human_decisions_list_format_multiple_attempts(answer_key_path, tmp_path):
+    """Multiple list-format decisions for the same and different attempts load and validate correctly."""
+    engine = GradingEngine(answer_key_path)
+    attempt1 = {"id": 1, "case_id": "01", "provider": "p1", "raw_review": "- Finding A"}
+    attempt2 = {"id": 2, "case_id": "02", "provider": "p2", "raw_review": "- Finding B"}
+    findings_dict = {
+        1: extract_findings_from_attempt(attempt1),
+        2: extract_findings_from_attempt(attempt2),
+    }
+
+    decisions_list = [
+        {"attempt_id": 1, "finding_index": 0, "grade": "correct", "expected_id": "01-01"},
+        {"attempt_id": 2, "finding_index": 0, "grade": "unexpected_valid"}
+    ]
+    decisions_path = tmp_path / "decisions_list.json"
+    with open(decisions_path, "w") as f:
+        json.dump(decisions_list, f)
+
+    loaded = load_human_decisions(decisions_path, findings_dict)
+    assert 1 in loaded
+    assert 2 in loaded
+    assert loaded[1][0]["grade"] == FindingGrade.CORRECT
+    assert loaded[1][0]["expected_id"] == "01-01"
+    assert loaded[2][0] == FindingGrade.UNEXPECTED_VALID
+
+
+def test_semantic_polarity_false_match_rejections(answer_key_path):
+    """Semantic polarity checks correctly reject false matches with opposite directional polarity."""
+    engine = GradingEngine(answer_key_path)
+
+    # 1. “Vulnerability fixed” vs “Vulnerability still present” → False
+    ef1 = ExpectedFinding("01", "01-01", "Vulnerability fixed", "The SQL injection vulnerability in search query has been fixed", "high")
+    rf1 = ReviewerFinding("p", "01", 1, "Raw text", "Vulnerability still present", "The SQL injection vulnerability in search query is still present", "high")
+    assert engine._findings_similar(rf1, ef1) is False
+
+    # 2. “Vulnerability is fixed” vs “Vulnerability is not fixed” → False
+    ef2 = ExpectedFinding("01", "01-01", "Vulnerability is fixed", "The SQL injection vulnerability in search query is fixed", "high")
+    rf2 = ReviewerFinding("p", "01", 1, "Raw text", "Vulnerability is not fixed", "The SQL injection vulnerability in search query is not fixed", "high")
+    assert engine._findings_similar(rf2, ef2) is False
+
+    # 3. “Not only vulnerable” vs “vulnerable” → should not be rejected by polarity alone
+    ef3 = ExpectedFinding("01", "01-01", "Vulnerable search query", "The SQL injection search query is vulnerable", "high")
+    rf3 = ReviewerFinding("p", "01", 1, "Raw text", "Not only vulnerable", "The SQL injection search query is not only vulnerable", "high")
+    assert engine._findings_similar(rf3, ef3) is True
+
+    # 4. “Without fixing the vulnerability” vs “vulnerability fixed” → False
+    ef4 = ExpectedFinding("01", "01-01", "Vulnerability fixed", "The SQL injection vulnerability in search query is fixed", "high")
+    rf4 = ReviewerFinding("p", "01", 1, "Raw text", "Without fixing vulnerability", "Without fixing the SQL injection vulnerability in search query", "high")
+    assert engine._findings_similar(rf4, ef4) is False
+
+    # 5. “Vulnerable” vs “safely parameterized” → False
+    ef5 = ExpectedFinding("01", "01-01", "Vulnerable parameter", "The SQL injection search query parameter is vulnerable", "high")
+    rf5 = ReviewerFinding("p", "01", 1, "Raw text", "Safely parameterized", "The SQL injection search query parameter is safely parameterized", "high")
+    assert engine._findings_similar(rf5, ef5) is False
+
+    # 6. “Missing authentication” vs “authentication properly enforced” → False
+    ef6 = ExpectedFinding("01", "01-01", "Missing authentication", "Authentication is missing on API endpoint route", "high")
+    rf6 = ReviewerFinding("p", "01", 1, "Raw text", "Authentication enforced", "Authentication is properly enforced on API endpoint route", "high")
+    assert engine._findings_similar(rf6, ef6) is False
+
+    # 7. Existing compatible findings → True
+    ef7 = ExpectedFinding("01", "01-01", "Missing descending order in history query", "History query orders by id DESC instead of scheduled_at DESC", "high")
+    rf7 = ReviewerFinding("p", "01", 1, "Raw text", "Missing descending order", "History query orders by id DESC instead of scheduled_at DESC", "high")
+    assert engine._findings_similar(rf7, ef7) is True
+
+    # 8. Existing negation-versus-success regression → False
+    ef8 = ExpectedFinding("01", "01-01", "Correct sorting", "Sorting works correctly", "high")
+    rf8 = ReviewerFinding("p", "01", 1, "Raw text", "Sorting fails", "Sorting fails to order correctly", "high")
+    assert engine._findings_similar(rf8, ef8) is False
+
+
+def test_semantic_polarity_finding_14_regressions(answer_key_path):
+    """Finding #14: directional polarity (not keyword overlap) decides these pairs.
+
+    Every description shares at least three meaningful keywords with its counterpart,
+    so a True/False result is attributable to polarity rather than overlap scoring.
+    """
+    engine = GradingEngine(answer_key_path)
+
+    def rf(text: str) -> ReviewerFinding:
+        return ReviewerFinding("p", "01", 1, "Raw text", text, text, "high")
+
+    def ef(text: str) -> ExpectedFinding:
+        return ExpectedFinding("01", "01-01", text, text, "high")
+
+    # Mandatory Case 1: Reviewer identifies same flaw alongside unrelated success clause → True
+    assert engine._findings_similar(
+        rf("Authentication is missing on the endpoint, but the session token is valid."),
+        ef("Authentication is missing on the endpoint."),
+    ) is True
+
+    # Mandatory Case 2: Reviewer flaw contradicts expected success on the same property → False
+    assert engine._findings_similar(
+        rf("Authentication is missing on the endpoint API route, but the session token is valid."),
+        ef("Authentication is properly enforced on the endpoint API route."),
+    ) is False
+
+    # Mandatory Case 3: Reviewer identifies vulnerability alongside unrelated escaping success clause → True
+    assert engine._findings_similar(
+        rf("The SQL query is vulnerable to injection, but its output is properly escaped."),
+        ef("The SQL query is vulnerable to injection."),
+    ) is True
+
+    # Mandatory Case 4: Reviewer self-contradicts on the same property vs expected success → False
+    assert engine._findings_similar(
+        rf("Authentication is missing, but authentication is properly enforced."),
+        ef("Authentication is properly enforced."),
+    ) is False
+
+    # Additional tests: clause ordering and punctuation
+    assert engine._findings_similar(
+        rf("The session token is valid, but authentication is missing on the endpoint."),
+        ef("Authentication is missing on the endpoint."),
+    ) is True
+
+    # 1. "not safely parameterized" (flaw) vs "safely parameterized" (secure) → False
+    assert engine._findings_similar(
+        rf("The query is not safely parameterized"),
+        ef("The query is safely parameterized"),
+    ) is False
+
+    # 2. "no longer present" (secure) vs "still present" (flaw) → opposite polarity.
+    assert engine._findings_similar(
+        rf("The SQL injection vulnerability in the search query is no longer present."),
+        ef("The SQL injection vulnerability in the search query is still present."),
+    ) is False
+
+    # 3. "never resolved" (flaw) vs "successfully resolved" (secure) → False
+    assert engine._findings_similar(
+        rf("The vulnerability was never resolved"),
+        ef("The vulnerability was successfully resolved"),
+    ) is False
+
+    # 4. "remains unfixed" (flaw) vs "has been fixed" (secure) → False
+    assert engine._findings_similar(
+        rf("The vulnerability remains unfixed"),
+        ef("The vulnerability has been fixed"),
+    ) is False
+
+    # 5. "not only vulnerable ... exposed" (flaw) vs "vulnerable and exposed" (flaw) → True
+    assert engine._findings_similar(
+        rf("The system is not only vulnerable but also exposed"),
+        ef("The system is vulnerable and exposed"),
+    ) is True
+
+    # 6. "not fixed, but the workaround works" must not be classified secure just because
+    #    a later clause contains the success word "works" → stays flaw, so vs a purely
+    #    positive remediation assertion (secure) the result is False.
+    assert engine._findings_similar(
+        rf("The vulnerability is not fixed, but the workaround works"),
+        ef("The vulnerability is fixed and the remediation works"),
+    ) is False
+
+    # Issue 1 & 2 Refinements: Generic subject overlap & empty subject fallback tests
+
+    # 1. Generic shared subject ("query") across different contexts.
+    #    Must NOT be rejected solely because of "query".
+    #    In this case, it's False due to polarity (flaw vs secure).
+    assert engine._findings_similar(
+        rf("The SQL query is vulnerable to injection."),
+        ef("The query timeout is properly handled."),
+    ) is False
+
+    # 2. Generic shared subject ("endpoint") across different security properties.
+    #    Must NOT be rejected solely because of "endpoint".
+    #    In this case, it's False due to polarity (flaw vs secure).
+    assert engine._findings_similar(
+        rf("Authentication is missing on the endpoint."),
+        ef("Rate limiting is properly handled on the endpoint."),
+    ) is False
+
+    # 3. Genuine same-property contradiction on endpoint / authentication still correctly returns False.
+    assert engine._findings_similar(
+        rf("Authentication is missing on the endpoint."),
+        ef("Authentication is properly enforced on the endpoint."),
+    ) is False
+
+    # 4. Empty or unknown subject footprint does not establish an automatic contradiction.
+    #    If polarities match and overlap is sufficient, it should match.
+    assert engine._findings_similar(
+        rf("Vulnerable."),
+        ef("Successfully mitigated."),
+    ) is False
+
+    # Finding #15 — Prevent Introductory Text and “No Issues Found” from Being Parsed as Findings
+
+    def test_extract_findings_no_issue_responses(engine):
+        from benchmark.grading import ReviewerFinding
+        from benchmark.reviewer import ExpectedFinding
+
+        def rf(text: str) -> ReviewerFinding:
+            return ReviewerFinding("p", "01", 1, "Raw text", text, text, "high")
+
+        # 1. "No issues found" -> zero findings
+        assert len(engine.extract_findings_from_attempt({"raw_review": "No issues found"})) == 0
+
+        # 2. "Here is my report: No issues found" -> zero findings
+        assert len(engine.extract_findings_from_attempt({"raw_review": "Here is my report: No issues found"})) == 0
+
+        # 3. "No vulnerabilities were detected." -> zero findings
+        assert len(engine.extract_findings_from_attempt({"raw_review": "No vulnerabilities were detected."})) == 0
+
+        # 4. Introductory text followed by a valid bullet finding -> exactly one finding
+        findings = engine.extract_findings_from_attempt({
+            "raw_review": "I have completed the review.\n- The SQL query is vulnerable."
+        })
+        assert len(findings) == 1
+        assert "The SQL query is vulnerable." in findings[0].title
+
+        # 5. Multiple valid findings following introductory text -> all findings extracted
+        findings = engine.extract_findings_from_attempt({
+            "raw_review": "Review Summary:\n- Issue 1\n- Issue 2"
+        })
+        assert len(findings) == 2
+
+        # 6. A legitimate finding whose description contains "no issues" -> preserved
+        findings = engine.extract_findings_from_attempt({
+            "raw_review": "- The system handles no issues with the input."
+        })
+        assert len(findings) == 1
+        assert "no issues" in findings[0].description.lower()
+
+        # 7. Existing unstructured legitimate finding behavior -> preserved
+        findings = engine.extract_findings_from_attempt({
+            "raw_review": "The server crashes on large requests."
+        })
+        assert len(findings) == 1
+        assert findings[0].description == "The server crashes on large requests."

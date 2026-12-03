@@ -3,6 +3,7 @@
 import json
 import tempfile
 import errno
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -126,7 +127,7 @@ class GradingEngine:
         reviewer_findings: list[ReviewerFinding],
         grader: str = "human",
         unexpected_valid_indices: list[int] | set[int] | None = None,
-        finding_grades_override: dict[int, FindingGrade] | None = None,
+        finding_grades_override: dict[int, FindingGrade | str | dict[str, Any]] | None = None,
     ) -> CaseGradingResult:
         """Grade a set of reviewer findings against expected findings."""
         expected = self.get_expected_findings(case_id)
@@ -140,21 +141,55 @@ class GradingEngine:
         # First pass: match reviewer findings to expected findings
         for idx, rf in enumerate(reviewer_findings):
             match = self._find_match(rf, expected, matched_expected_ids)
+            grade = None
+            finding_grader = "human"
+            matched_expected_id_val = None
+            rationale = ""
 
             if idx in finding_grades_override:
-                grade = finding_grades_override[idx]
+                override_entry = finding_grades_override[idx]
+                expected_id_override = None
+                if isinstance(override_entry, FindingGrade):
+                    grade = override_entry
+                elif isinstance(override_entry, str):
+                    grade = FindingGrade(override_entry)
+                elif isinstance(override_entry, dict):
+                    g_raw = override_entry.get("grade")
+                    if isinstance(g_raw, FindingGrade):
+                        grade = g_raw
+                    elif isinstance(g_raw, str):
+                        grade = FindingGrade(g_raw)
+                    else:
+                        raise ValueError(f"Invalid grade in override for attempt {attempt_id}, finding index {idx}.")
+                    expected_id_override = override_entry.get("expected_id")
+                else:
+                    raise ValueError(f"Invalid override format for attempt {attempt_id}, finding index {idx}.")
+
                 if grade == FindingGrade.CORRECT:
-                    rationale = "Verified correct by human grader"
+                    if expected_id_override is not None:
+                        if expected_id_override not in expected_by_id:
+                            raise ValueError(f"Invalid expected_id '{expected_id_override}' specified for attempt {attempt_id}, finding index {idx}.")
+                        if expected_id_override in matched_expected_ids:
+                            raise ValueError(f"Expected finding '{expected_id_override}' has already been matched (duplicate mapping).")
+                        match = expected_by_id[expected_id_override]
+
                     if match:
                         matched_expected_ids.add(match.finding_id)
+                        matched_expected_id_val = match.finding_id
+                        rationale = f"Verified correct by human grader (matched to expected finding '{match.finding_id}')"
+                    else:
+                        matched_expected_id_val = None
+                        rationale = "Verified correct by human grader (no matching expected finding)"
                 elif grade == FindingGrade.DUPLICATE:
                     rationale = "Marked duplicate by human grader"
+                    matched_expected_id_val = None
                 elif grade == FindingGrade.UNEXPECTED_VALID:
                     rationale = "Verified valid by human grader (unexpected valid finding not in answer key)"
+                    matched_expected_id_val = None
                 else:
                     rationale = "Marked unsupported or rejected by human grader"
+                    matched_expected_id_val = None
                 finding_grader = "human"
-                matched_expected_id_val = match.finding_id if match and grade == FindingGrade.CORRECT else None
             elif match:
                 grade = FindingGrade.CORRECT
                 matched_expected_ids.add(match.finding_id)
@@ -220,31 +255,217 @@ class GradingEngine:
         return None
 
     def _findings_similar(self, rf: ReviewerFinding, ef: ExpectedFinding | ReviewerFinding) -> bool:
-        """Check if two findings are similar (simple text matching with semantic polarity check)."""
+        """Check if two findings are similar (directional semantic polarity + keyword overlap)."""
         rf_text = f"{rf.title} {rf.description}".lower()
         ef_text = f"{ef.title} {ef.description}".lower()
 
-        # Check for opposite polarity / negation mismatch
-        negation_terms = {"not", "fails", "fail", "missing", "without", "incorrect", "wrong", "no", "never", "broken", "skip", "skips"}
-        success_terms = {"correct", "properly", "valid", "successfully", "ensures", "works", "good", "right"}
+        # Directional semantic polarity check with phrase-aware local negation handling.
+        flaw_indicators = {"vulnerable", "vulnerability", "flaw", "bug", "missing", "fails", "fail", "broken", "unprotected", "exposed", "incorrect", "wrong", "bypass", "lack", "lacks", "unvalidated", "unsanitized"}
+        secure_indicators = {"safe", "safely", "protected", "secured", "mitigated", "fixed", "correct", "properly", "valid", "parameterized", "enforced", "implemented", "works", "successful", "escaped", "sanitized", "validated", "handled"}
+        # Remediation verbs (e.g. "resolved") are only secure when positively asserted;
+        # a local negation ("never resolved", "not resolved") makes them a flaw instead.
+        remediation_verbs = {"resolved", "remediated"}
+        negation_words = {"not", "no", "never", "without"}
 
-        rf_tokens = set(rf_text.split())
-        ef_tokens = set(ef_text.split())
+        # Multi-word remediation phrases. Each phrase is checked for a local negation in
+        # the up-to-three tokens preceding it (with optional intervening determiner/
+        # copula/degree words such as "a", "is", "any", "longer", "only") before the
+        # phrase is treated as a positive (secure) assertion. This makes the early
+        # phrase recognition respect negation instead of short-circuiting to "secure".
+        secure_phrases = (
+            "safely parameterized",
+            "successfully resolved",
+            "successfully mitigated",
+            "successfully fixed",
+            "properly enforced",
+            "no longer present",
+            "vulnerability fixed",
+            "vulnerability resolved",
+            "vulnerability mitigated",
+            "has been fixed",
+            "is fixed",
+            "are fixed",
+        )
+        # Multi-word flaw phrases. A negated flaw phrase ("not still present") is the
+        # opposite (secure) assertion.
+        flaw_phrases = (
+            "still present",
+            "remains unfixed",
+            "not fixed",
+            "not resolved",
+            "not mitigated",
+            "not secured",
+            "not protected",
+        )
+        # Words that may sit between a negation and the phrase/indicator it scopes over.
+        scope_fillers = {"a", "an", "the", "any", "is", "was", "were", "longer", "only", "been", "being", "still", "ever"}
 
-        rf_has_negation = bool(rf_tokens & negation_terms)
-        ef_has_negation = bool(ef_tokens & negation_terms)
-        rf_has_success = bool(rf_tokens & success_terms)
-        ef_has_success = bool(ef_tokens & success_terms)
-
-        # If one claims failure/absence/bug and the other claims success/correctness, they are opposite polarity
-        if (rf_has_negation and ef_has_success) or (ef_has_negation and rf_has_success):
+        def _preceded_by_negation(words: list[str], start: int) -> bool:
+            """True if a negation scopes over words[start] within the local window."""
+            # If the phrase itself starts with or is preceded by "no longer", handle specially
+            if start > 0 and words[start - 1] == "longer" and start > 1 and words[start - 2] == "no":
+                return False  # "no longer" is part of the flaw phrase "no longer present" (secure)
+            j = start - 1
+            steps = 0
+            while j >= 0 and steps < 3:
+                w = words[j]
+                if w in negation_words:
+                    if w == "no" and j + 1 < len(words) and words[j + 1] == "longer":
+                        j -= 1
+                        steps += 1
+                        continue
+                    return True
+                if w not in scope_fillers:
+                    break
+                j -= 1
+                steps += 1
             return False
 
-        # Check for significant keyword overlap
-        rf_words = set(rf_text.split())
-        ef_words = set(ef_text.split())
+        def get_direction(text: str) -> str:
+            words = re.findall(r'\w+', text.lower())
 
-        # Require at least 3 common meaningful words
+            # 1) Early multi-word phrase recognition, negation-aware.
+            for phrase in secure_phrases:
+                p_tokens = phrase.split()
+                n = len(p_tokens)
+                for start in range(len(words) - n + 1):
+                    if words[start:start + n] == p_tokens:
+                        if not _preceded_by_negation(words, start):
+                            return "secure"
+                        # A negated remediation phrase ("not safely parameterized",
+                        # "never resolved", "without fixing") is a flaw assertion.
+                        return "flaw"
+            for phrase in flaw_phrases:
+                p_tokens = phrase.split()
+                n = len(p_tokens)
+                for start in range(len(words) - n + 1):
+                    if words[start:start + n] == p_tokens:
+                        if not _preceded_by_negation(words, start):
+                            return "flaw"
+                        # A negated flaw phrase ("not still present") is a secure assertion.
+                        return "secure"
+
+            has_flaw = False
+            has_secure = False
+
+            for i, w in enumerate(words):
+                if w in flaw_indicators:
+                    # "no longer present" is a fixed flaw idiom: the vulnerability is gone.
+                    if i >= 2 and words[i - 2] == "no" and words[i - 1] == "longer":
+                        has_flaw = True
+                        continue
+                    negated = _preceded_by_negation(words, i)
+                    # "not only vulnerable" is still a flaw assertion.
+                    if i > 0 and words[i - 1] == "only":
+                        negated = False
+
+                    if negated:
+                        has_secure = True
+                    else:
+                        has_flaw = True
+
+                if w in secure_indicators:
+                    negated = _preceded_by_negation(words, i)
+
+                    if negated:
+                        has_flaw = True
+                    else:
+                        has_secure = True
+
+                if w in remediation_verbs:
+                    negated = _preceded_by_negation(words, i)
+
+                    if negated:
+                        has_flaw = True
+                    else:
+                        has_secure = True
+
+            if has_flaw and not has_secure:
+                return "flaw"
+            if has_secure and not has_flaw:
+                return "secure"
+            return "neutral"
+
+        rf_dir = get_direction(rf_text)
+        ef_dir = get_direction(ef_text)
+
+        # Directional contradiction: opposite flaw/secure assertions never match.
+        if rf_dir in ("flaw", "secure") and ef_dir in ("flaw", "secure") and rf_dir != ef_dir:
+            return False
+
+        # Targeted clause-level property contradiction check.
+        # Compares clauses between reviewer and expected findings. If one side asserts
+        # a flaw on a given property/subject and the other side asserts success on the
+        # *same* property/subject, reject the match. Unrelated positive/negative
+        # observations in separate clauses do not trigger a rejection.
+        clause_split = re.compile(r"\.|;|:|,|\bbut\b|\bhowever\b|\balthough\b|\byet\b|\bwhereas\b")
+        clause_flaw = set(flaw_indicators)
+        clause_success = set(secure_indicators) | remediation_verbs | {"successfully", "resolved", "remediated"}
+        stop_words = {"the", "a", "an", "and", "or", "is", "in", "to", "of", "for", "with", "on", "at", "by", "this", "that", "it", "as", "be", "are", "was", "were", "its", "it's"}
+        eval_indicators = clause_flaw | clause_success | {"valid", "escaped"}
+        generic_subjects = {
+            "endpoint", "query", "route", "api", "parameter", "code", "function", "method",
+            "class", "module", "file", "line", "variable", "object", "data", "input",
+            "output", "header", "request", "response", "system", "application",
+            "server", "client", "user", "observation", "finding", "issue", "problem",
+            "vulnerability", "flaw", "result", "value", "field", "property", "item",
+            "section", "block", "call", "url", "path", "session", "token"
+        }
+
+        def _clause_info(raw: str) -> tuple[set[str], bool, bool]:
+            toks = re.findall(r'\w+', raw.lower())
+            if not toks:
+                return set(), False, False
+            has_flaw = has_success = False
+            subject_words = set()
+            for i, w in enumerate(toks):
+                neg = _preceded_by_negation(toks, i)
+                if w in clause_flaw and not neg:
+                    has_flaw = True
+                if w in clause_success and not neg:
+                    has_success = True
+                if w not in stop_words and w not in eval_indicators:
+                    subject_words.add(w)
+            return subject_words, has_flaw, has_success
+
+        def _clauses(text: str):
+            return [_clause_info(raw) for raw in clause_split.split(text) if raw.strip()]
+
+        rf_clauses = _clauses(rf_text)
+        ef_clauses = _clauses(ef_text)
+
+        conflict_found = False
+        for r_subj, r_flaw, r_success in rf_clauses:
+            for e_subj, e_flaw, e_success in ef_clauses:
+                if (r_flaw and e_success) or (e_flaw and r_success):
+                    if r_subj and e_subj:
+                        # Compute intersection excluding generic subjects unless they are the *only* subjects present on both sides.
+                        specific_r = r_subj - generic_subjects
+                        specific_e = e_subj - generic_subjects
+                        shared_specific = specific_r & specific_e
+                        if shared_specific:
+                            conflict_found = True
+                            break
+                        elif not specific_r and not specific_e:
+                            # Both sides only have generic subjects (e.g. both just talk about "endpoint" or "query")
+                            if r_subj & e_subj:
+                                conflict_found = True
+                                break
+                    else:
+                        # Do not treat missing subject footprints as an automatic contradiction.
+                        pass
+            if conflict_found:
+                break
+
+
+        if conflict_found:
+            return False
+
+        # Polarity comparison above is independent of keyword-overlap scoring below.
+        # Require at least 3 common meaningful words.
+        rf_words = set(re.findall(r'\w+', rf_text))
+        ef_words = set(re.findall(r'\w+', ef_text))
+
         common = rf_words & ef_words - {"the", "a", "an", "and", "or", "is", "in", "to", "of", "for", "with", "on", "at", "by", "this", "that", "it", "as", "be", "are", "was", "were"}
 
         return len(common) >= 3
@@ -439,6 +660,26 @@ def extract_findings_from_attempt(attempt: dict | Any) -> list[ReviewerFinding]:
     flush_current()
 
     if not findings and raw_review.strip():
+        # Check if the entire review is just a "no issues" summary.
+        # We normalize whitespace and case to handle variations.
+        normalized_review = " ".join(raw_review.split()).lower()
+        no_issue_indicators = {
+            "no issues found",
+            "no vulnerabilities found",
+            "no findings",
+            "no vulnerabilities detected",
+            "no problems identified",
+            "no bugs found",
+            "no issues detected",
+            "no vulnerabilities detected",
+        }
+
+        # If the normalized review matches an indicator or is essentially just one,
+        # we do not trigger the fallback finding.
+        if any(normalized_review == indicator or normalized_review.endswith(indicator)
+               for indicator in no_issue_indicators):
+            return []
+
         findings.append(
             ReviewerFinding(
                 provider=att_dict.get("provider", "unknown"),
@@ -498,7 +739,7 @@ def export_review_file(grading_engine: GradingEngine, completed_attempts: list[d
     print(f"Exported review file template to {export_path}")
 
 
-def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: dict[int, list[ReviewerFinding]]) -> dict[int, dict[int, FindingGrade]]:
+def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: dict[int, list[ReviewerFinding]]) -> dict[int, dict[int, FindingGrade | dict[str, Any]]]:
     """Load and validate human grading decisions file."""
     decisions_path = Path(decisions_path)
     if not decisions_path.exists():
@@ -511,7 +752,7 @@ def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: di
             raise ValueError(f"Malformed JSON in decisions file '{decisions_path}': {e}") from e
 
     valid_grades = {g.value for g in FindingGrade}
-    overrides: dict[int, dict[int, FindingGrade]] = {}
+    overrides: dict[int, dict[int, FindingGrade | dict[str, Any]]] = {}
     seen_decisions: set[tuple[int, int]] = set()
 
     raw_decisions = data
@@ -529,13 +770,23 @@ def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: di
                 raise ValueError(f"Unknown or uncompleted attempt ID {att_id} specified in decisions file.")
 
             if not isinstance(findings_map, dict):
-                raise ValueError(f"Decisions for attempt {att_id} must be a dictionary mapping finding index to grade.")
+                raise ValueError(f"Decisions for attempt {att_id} must be a dictionary mapping finding index to grade or decision object.")
 
-            for idx_str, grade_str in findings_map.items():
+            for idx_str, decision_val in findings_map.items():
                 try:
                     idx = int(idx_str)
                 except ValueError as e:
                     raise ValueError(f"Invalid finding index '{idx_str}' for attempt {att_id}.") from e
+
+                grade_str = None
+                expected_id_override = None
+                if isinstance(decision_val, str):
+                    grade_str = decision_val
+                elif isinstance(decision_val, dict):
+                    grade_str = decision_val.get("grade")
+                    expected_id_override = decision_val.get("expected_id")
+                else:
+                    raise ValueError(f"Invalid decision format for attempt {att_id}, finding {idx}.")
 
                 if grade_str not in valid_grades:
                     raise ValueError(f"Invalid grade '{grade_str}' for attempt {att_id}, finding {idx}. Valid grades: {sorted(valid_grades)}")
@@ -550,7 +801,13 @@ def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: di
 
                 if att_id not in overrides:
                     overrides[att_id] = {}
-                overrides[att_id][idx] = FindingGrade(grade_str)
+                if expected_id_override is not None:
+                    overrides[att_id][idx] = {
+                        "grade": FindingGrade(grade_str),
+                        "expected_id": expected_id_override
+                    }
+                else:
+                    overrides[att_id][idx] = FindingGrade(grade_str)
 
     elif isinstance(raw_decisions, list):
         for item in raw_decisions:
@@ -566,6 +823,7 @@ def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: di
                 raise ValueError(f"Invalid attempt_id or finding_index in decision item: {item}") from e
 
             grade_str = item["grade"]
+            expected_id_override = item.get("expected_id")
             if grade_str not in valid_grades:
                 raise ValueError(f"Invalid grade '{grade_str}'. Valid grades: {sorted(valid_grades)}")
 
@@ -582,7 +840,13 @@ def load_human_decisions(decisions_path: str | Path, completed_attempts_dict: di
 
             if att_id not in overrides:
                 overrides[att_id] = {}
-            overrides[att_id][idx] = FindingGrade(grade_str)
+            if expected_id_override is not None:
+                overrides[att_id][idx] = {
+                    "grade": FindingGrade(grade_str),
+                    "expected_id": expected_id_override
+                }
+            else:
+                overrides[att_id][idx] = FindingGrade(grade_str)
     else:
         raise ValueError("Decisions file root must be a dictionary or list.")
 

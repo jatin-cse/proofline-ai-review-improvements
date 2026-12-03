@@ -18,6 +18,7 @@ from benchmark.ledger import (
     get_coverage_matrix,
     update_attempt_status,
     mark_interrupted_attempts,
+    update_run_status,
 )
 from benchmark.reviewer import ReviewRequest, Reviewer
 from benchmark.runner import run_review
@@ -135,9 +136,23 @@ class ExperimentRunner:
         except subprocess.CalledProcessError:
             return "unknown"
 
-    def apply_patch(self, patch_path: Path) -> str:
+    def apply_patch(self, patch_path: Path, base_commit: str | None = None) -> str:
         """Apply a patch in an isolated temporary worktree and return the new commit hash."""
-        base_commit = self.get_base_commit()
+        resolved_base_commit = (
+            base_commit if base_commit is not None else self.get_base_commit()
+        )
+
+        # Validate that the requested base commit exists in the repository
+        try:
+            subprocess.run(
+                ["git", "-C", str(self.repository_path), "rev-parse", "--verify", f"{resolved_base_commit}^{{commit}}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as e:
+            raise ValueError(f"Invalid or non-existent base commit '{resolved_base_commit}': {e.stderr.strip()}")
+
         case_id = patch_path.parent.name
         timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
         branch_name = f"benchmark-tmp-{case_id}-{timestamp}"
@@ -147,9 +162,9 @@ class ExperimentRunner:
 
         exc = None
         try:
-            # Create uniquely named temporary branch and worktree based on base_commit
+            # Create uniquely named temporary branch and worktree based on resolved_base_commit
             subprocess.run(
-                ["git", "-C", str(self.repository_path), "worktree", "add", "-b", branch_name, str(worktree_path), base_commit],
+                ["git", "-C", str(self.repository_path), "worktree", "add", "-b", branch_name, str(worktree_path), resolved_base_commit],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -179,6 +194,15 @@ class ExperimentRunner:
                 text=True,
             )
             head_commit = result.stdout.strip()
+
+            # Create a persistent Git reference so git gc does not prune the commit object
+            subprocess.run(
+                ["git", "-C", str(self.repository_path), "update-ref", f"refs/benchmark/commits/{head_commit}", head_commit],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
             return head_commit
 
         except Exception as e:
@@ -220,7 +244,7 @@ class ExperimentRunner:
 
     def prepare_case_commits(self, config: ExperimentConfig, case_ids: list[str] | None = None) -> dict[str, str]:
         """Prepare head commits for all or selected cases by applying patches."""
-        base_commit = self.get_base_commit()
+        base_commit = config.base_commit or self.get_base_commit()
         head_commits = {}
 
         target_cases = case_ids if case_ids is not None else [f"{i:02d}" for i in range(1, 9)]
@@ -230,7 +254,7 @@ class ExperimentRunner:
                 head_commits[case_id] = config.head_commits[case_id]
             else:
                 case_info = self.load_case(case_id)
-                head_commit = self.apply_patch(case_info.patch_path)
+                head_commit = self.apply_patch(case_info.patch_path, base_commit=base_commit)
                 head_commits[case_id] = head_commit
 
         return head_commits
@@ -268,7 +292,7 @@ class ExperimentRunner:
     ) -> int:
         """Run a single case through the reviewer."""
         evidence_content = None
-        if case_info.evidence_path and case_info.evidence_path.exists():
+        if context_condition != "code_only" and case_info.evidence_path and case_info.evidence_path.exists():
             try:
                 evidence_content = case_info.evidence_path.read_text(encoding="utf-8")
             except Exception:
@@ -320,57 +344,99 @@ class ExperimentRunner:
         if case_ids is None:
             case_ids = [f"{i:02d}" for i in range(1, 9)]
 
+        is_real_reviewer = False
+        try:
+            from benchmark.real_reviewers import BaseRealReviewer
+            is_real_reviewer = isinstance(reviewer, BaseRealReviewer)
+        except ImportError:
+            pass
+
         # Determine head commits:
         if config.head_commits:
             head_commits = dict(config.head_commits)
         elif skip_git_commits:
+            if is_real_reviewer:
+                raise ValueError(
+                    f"Real reviewer '{reviewer.name}' requires case revisions (head_commits), but skip_git_commits=True and no head_commits were supplied. Set skip_git_commits=False or provide head_commits."
+                )
             head_commits = {}
         else:
             head_commits = self.prepare_case_commits(config, case_ids=case_ids)
 
+        if is_real_reviewer:
+            for case_id in case_ids:
+                if case_id not in head_commits or not head_commits[case_id] or not str(head_commits[case_id]).strip():
+                    raise ValueError(
+                        f"Real reviewer '{reviewer.name}' requires a valid non-empty head_commit for case '{case_id}', but none was supplied."
+                    )
+                rev = str(head_commits[case_id]).strip()
+                try:
+                    subprocess.run(
+                        ["git", "-C", str(self.repository_path), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                except subprocess.CalledProcessError as e:
+                    raise ValueError(
+                        f"Invalid or non-existent head_commit '{rev}' for case '{case_id}': {e.stderr.strip()}"
+                    )
+
         # Create the run
         run_id = self.create_run(config)
 
-        # Run each case
-        for case_id in case_ids:
-            case_info = self.load_case(case_id)
-            head_commit = head_commits.get(case_id, "")
+        update_run_status(self.db, run_id, "running")
 
-            base_c = config.base_commit or self.get_base_commit()
-            head_c = head_commit or ""
-            idempotency_key = f"{config.provider}-{case_id}-{config.run_name}-{base_c[:7]}-{head_c[:7]}"
+        try:
+            # Run each case
+            for case_id in case_ids:
+                case_info = self.load_case(case_id)
+                head_commit = head_commits.get(case_id, "")
 
-            self.run_case(
-                reviewer=reviewer,
+                base_c = config.base_commit or self.get_base_commit()
+                head_c = head_commit or ""
+                idempotency_key = f"{config.provider}-{case_id}-{config.run_name}-{base_c[:7]}-{head_c[:7]}"
+
+                self.run_case(
+                    reviewer=reviewer,
+                    run_id=run_id,
+                    case_info=case_info,
+                    base_commit=config.base_commit,
+                    head_commit=head_commit,
+                    idempotency_key=idempotency_key,
+                    trigger_type=config.trigger_type,
+                    context_condition=config.context_condition,
+                )
+
+            # Generate result summary
+            attempts = get_run_attempts(self.db, run_id)
+            completed = sum(1 for a in attempts if a["status"] == "completed")
+            failed = sum(1 for a in attempts if a["status"] == "failed")
+            quota_limited = sum(1 for a in attempts if a["status"] == "quota_limited")
+            interrupted = sum(1 for a in attempts if a["status"] == "interrupted")
+            unattempted = sum(1 for a in attempts if a["status"] == "unattempted")
+
+            update_run_status(self.db, run_id, "completed")
+
+            return ExperimentResult(
                 run_id=run_id,
-                case_info=case_info,
-                base_commit=config.base_commit,
-                head_commit=head_commit,
-                idempotency_key=idempotency_key,
-                trigger_type=config.trigger_type,
-                context_condition=config.context_condition,
+                run_name=config.run_name,
+                provider=config.provider,
+                total_cases=len(case_ids),
+                completed=completed,
+                failed=failed,
+                quota_limited=quota_limited,
+                interrupted=interrupted,
+                unattempted=unattempted,
+                attempts=[dict(a) for a in attempts],
             )
-
-        # Generate result summary
-        attempts = get_run_attempts(self.db, run_id)
-        completed = sum(1 for a in attempts if a["status"] == "completed")
-        failed = sum(1 for a in attempts if a["status"] == "failed")
-        quota_limited = sum(1 for a in attempts if a["status"] == "quota_limited")
-        interrupted = sum(1 for a in attempts if a["status"] == "interrupted")
-        unattempted = sum(1 for a in attempts if a["status"] == "unattempted")
-
-        return ExperimentResult(
-            run_id=run_id,
-            run_name=config.run_name,
-            provider=config.provider,
-            total_cases=len(case_ids),
-            completed=completed,
-            failed=failed,
-            quota_limited=quota_limited,
-            interrupted=interrupted,
-            unattempted=unattempted,
-            attempts=[dict(a) for a in attempts],
-        )
+        except Exception as e:
+            try:
+                update_run_status(self.db, run_id, "failed")
+            except Exception as status_err:
+                if hasattr(e, "add_note"):
+                    e.add_note(f"Failed to update run status to failed: {status_err}")
+            raise
 
     def recover_interrupted(self, run_id: int) -> int:
         """Mark interrupted attempts and return count."""

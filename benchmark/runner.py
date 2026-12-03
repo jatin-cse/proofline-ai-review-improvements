@@ -56,8 +56,15 @@ class LeaseHeartbeatManager:
                 if self._stop_event.is_set():
                     break
                 try:
-                    conn_uri = self.db_path if self.db_path else "file:memdb?mode=memory&cache=shared"
+                    conn_uri = self.db_path
                     is_uri = conn_uri.startswith("file:") or conn_uri == ":memory:"
+                    # For in-memory database to be shared, it must use the file: uri syntax with cache=shared.
+                    # Note: We need a unique database name for shared memory, otherwise all tests share the same "memdb"
+                    db_name = f"memdb_{self.attempt_id}"
+                    if conn_uri == ":memory:":
+                        conn_uri = f"file:{db_name}?mode=memory&cache=shared"
+                        is_uri = True
+
                     with sqlite3.connect(conn_uri, uri=is_uri, timeout=5.0) as hb_conn:
                         hb_conn.execute("PRAGMA busy_timeout = 5000")
                         success = renew_lease(
@@ -78,6 +85,7 @@ class LeaseHeartbeatManager:
                 except Exception:
                     break
 
+            # Check if renewal succeeded
             if not success:
                 self.ownership_lost.set()
                 break

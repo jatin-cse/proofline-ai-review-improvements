@@ -16,8 +16,14 @@ def migrate(db):
     for path in sorted(Path(__file__).with_name("migrations").glob("*.sql")):
         number = int(path.name.split("_", 1)[0])
         if number > version:
-            with db:
-                db.executescript(f"BEGIN;\n{path.read_text()}\nPRAGMA user_version = {number};\nCOMMIT;")
+            db.execute("BEGIN")
+            try:
+                db.executescript(path.read_text())
+                db.execute(f"PRAGMA user_version = {number}")
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
 
 
 def schedule(db, report, scheduled_at):

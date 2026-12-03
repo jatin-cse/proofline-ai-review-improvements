@@ -82,6 +82,30 @@ def _sanitize_csv_value(value: Any) -> str:
     return str_val
 
 
+def _sanitize_markdown_table_cell(value: Any) -> str:
+    """Sanitize and escape table cell content for Markdown tables to prevent pipe breakage."""
+    if value is None:
+        return ""
+    str_val = str(value)
+    # Escape unescaped pipe characters
+    # If already escaped or part of a link, handle carefully or replace | with \|
+    # Avoid double escaping: if \| already present, don't replace again unless necessary, but standard str.replace('|', '\\|') is robust if careful.
+    # To avoid double escaping: replace all unescaped | with \|
+    # Simple approach: replace | with \| while preserving existing \|
+    parts = str_val.split(r"\|")
+    escaped_parts = [p.replace("|", r"\|") for p in parts]
+    return r"\|".join(escaped_parts)
+
+
+def _sanitize_markdown_link_url(url: str) -> str:
+    """Sanitize markdown link URL to ensure special characters like pipes don't break markdown parsers."""
+    if not url:
+        return ""
+    # In Markdown link destinations `[text](url)`, unescaped spaces or parentheses or pipes can break parsing.
+    # Replacing | with %7C in URLs ensures valid markdown link syntax.
+    return url.replace("|", "%7C")
+
+
 class ReportGenerator:
     """Generate professional reports from benchmark data."""
 
@@ -425,7 +449,7 @@ class ReportGenerator:
 
         for row in report.coverage_matrix:
             lines.append(
-                f"| {row['provider']} | {row['case_id']} | "
+                f"| {_sanitize_markdown_table_cell(row['provider'])} | {_sanitize_markdown_table_cell(row['case_id'])} | "
                 f"{row['total_attempts']} | {row['completed']} | "
                 f"{row['failed']} | {row['quota_limited']} | "
                 f"{row['interrupted']} | "
@@ -442,11 +466,15 @@ class ReportGenerator:
 
         for a in report.attempts:
             url = _validate_external_review_url(a.get("external_review_url"))
-            link = f"[Review]({url})" if url else "N/A"
+            if url:
+                sanitized_url = _sanitize_markdown_link_url(url)
+                link = f"[Review]({sanitized_url})"
+            else:
+                link = "N/A"
             lines.append(
-                f"| {a['id']} | {a['provider']} | {a['case_id']} | "
-                f"{a['status']} | {a['attempt_kind']} | "
-                f"{a['trigger_type']} | {link} |"
+                f"| {a['id']} | {_sanitize_markdown_table_cell(a['provider'])} | {_sanitize_markdown_table_cell(a['case_id'])} | "
+                f"{_sanitize_markdown_table_cell(a['status'])} | {_sanitize_markdown_table_cell(a['attempt_kind'])} | "
+                f"{_sanitize_markdown_table_cell(a['trigger_type'])} | {link} |"
             )
 
         lines.extend(["", "## External Evidence Metadata", ""])

@@ -29,6 +29,7 @@ def review_request():
         repository_path=".",
         base_commit="abc123",
         head_commit="def456",
+        attempt_uuid="12345678-1234-5678-1234-567812345678",
     )
 
 
@@ -163,7 +164,7 @@ def test_greptile_request_construction(monkeypatch, review_request):
     assert headers["Content-Type"] == "application/json"
     base_c = review_request.base_commit[:7]
     head_c = review_request.head_commit[:7]
-    assert payload["sessionId"] == f"benchmark-{review_request.case_id}-{review_request.context_condition}-{base_c}-{head_c}"
+    assert payload["sessionId"] == f"benchmark-{review_request.case_id}-{review_request.context_condition}-{base_c}-{head_c}-{review_request.attempt_uuid}"
     assert payload["stream"] is False
     assert len(payload["repositories"]) == 1
     assert payload["repositories"][0]["repository"] == "test-org/test-repo"
@@ -575,9 +576,9 @@ def test_greptile_payload_uniqueness_and_stability(monkeypatch):
     config = ReviewerConfig(name="greptile", api_key_env="GREPTILE_API_KEY")
     reviewer = GreptileReviewer(config)
 
-    # 1. Two distinct attempts with identical case/context/commits but different attempt_id must not collide
-    req_att1 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1)
-    req_att2 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=2)
+    # 1. Two distinct attempts with identical case/context/commits but different attempt_uuid must not collide
+    req_att1 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1, attempt_uuid="uuid-1111-1111")
+    req_att2 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=2, attempt_uuid="uuid-2222-2222")
 
     _, _, p_att1 = reviewer._build_request_payload(req_att1)
     _, _, p_att2 = reviewer._build_request_payload(req_att2)
@@ -585,9 +586,9 @@ def test_greptile_payload_uniqueness_and_stability(monkeypatch):
     assert p_att1["sessionId"] != p_att2["sessionId"]
     assert p_att1["messages"][0]["id"] != p_att2["messages"][0]["id"]
 
-    # 2. Retries of the same attempt (same attempt_id) must produce stable (identical) IDs
-    req_retry1 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1)
-    req_retry2 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1)
+    # 2. Retries of the same attempt (same attempt_uuid) must produce stable (identical) IDs
+    req_retry1 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1, attempt_uuid="uuid-1111-1111")
+    req_retry2 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc1111", head_commit="def2222", context_condition="code_only", attempt_id=1, attempt_uuid="uuid-1111-1111")
 
     _, _, p_r1 = reviewer._build_request_payload(req_retry1)
     _, _, p_r2 = reviewer._build_request_payload(req_retry2)
@@ -596,7 +597,7 @@ def test_greptile_payload_uniqueness_and_stability(monkeypatch):
     assert p_r1["messages"][0]["id"] == p_r2["messages"][0]["id"]
 
     # 3. Different commits/context must also have unique IDs
-    req3 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc3333", head_commit="def4444", context_condition="full", attempt_id=1)
+    req3 = ReviewRequest(case_id="01", repository_path=".", base_commit="abc3333", head_commit="def4444", context_condition="full", attempt_id=1, attempt_uuid="uuid-1111-1111")
     _, _, p3 = reviewer._build_request_payload(req3)
 
     assert p_att1["sessionId"] != p3["sessionId"]

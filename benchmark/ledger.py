@@ -51,6 +51,33 @@ def get_run(connection, run_id):
     ).fetchone()
 
 
+def update_run_status(connection, run_id, status):
+    """Update a benchmark run's status after verifying its existence."""
+    allowed_statuses = {"planned", "running", "completed", "failed"}
+    if status not in allowed_statuses:
+        raise ValueError(f"Invalid run status: '{status}'. Must be one of {allowed_statuses}")
+
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        run = connection.execute(
+            "SELECT id FROM benchmark_runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if run is None:
+            connection.commit()
+            raise ValueError(f"Benchmark run {run_id} does not exist.")
+
+        connection.execute(
+            "UPDATE benchmark_runs SET status = ? WHERE id = ?",
+            (status, run_id),
+        )
+        connection.commit()
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+
+
 def create_attempt(
     connection,
     run_id,
@@ -109,7 +136,40 @@ def create_attempt(
     settings_json = json.dumps(settings, sort_keys=True, default=json_default)
 
     try:
-        with connection:
+        in_existing_transaction = connection.in_transaction
+        if not in_existing_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        try:
+            run_row = connection.execute(
+                "SELECT config_json FROM benchmark_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is not None:
+                try:
+                    run_config = json.loads(run_row["config_json"] or "{}")
+                except Exception:
+                    run_config = {}
+                run_condition = run_config.get("context_condition")
+                if run_condition is not None and run_condition != context_condition:
+                    if not in_existing_transaction:
+                        connection.rollback()
+                    raise ValueError(
+                        f"Attempt context condition '{context_condition}' conflicts with run configuration context condition '{run_condition}'."
+                    )
+
+            existing_condition_row = connection.execute(
+                "SELECT context_condition FROM benchmark_attempts WHERE run_id = ? LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if existing_condition_row is not None:
+                established_condition = existing_condition_row["context_condition"]
+                if established_condition != context_condition:
+                    if not in_existing_transaction:
+                        connection.rollback()
+                    raise ValueError(
+                        f"Attempt context condition '{context_condition}' conflicts with established run context condition '{established_condition}'."
+                    )
+
             if parent_attempt_id is not None:
                 parent = connection.execute(
                     """
@@ -121,6 +181,8 @@ def create_attempt(
                 ).fetchone()
 
                 if parent is None:
+                    if not in_existing_transaction:
+                        connection.rollback()
                     raise ValueError("Parent attempt does not exist.")
 
                 if (
@@ -129,6 +191,8 @@ def create_attempt(
                     or parent["case_id"] != case_id
                     or parent["context_condition"] != context_condition
                 ):
+                    if not in_existing_transaction:
+                        connection.rollback()
                     raise ValueError(
                         "Parent must belong to the same run, provider, "
                         "case, and context condition."
@@ -153,9 +217,20 @@ def create_attempt(
                     model, plan, settings_json, attempt_uuid,
                 ),
             )
+            if not in_existing_transaction:
+                connection.commit()
             return cursor.lastrowid
+        except Exception:
+            if not in_existing_transaction:
+                connection.rollback()
+            raise
 
     except sqlite3.IntegrityError:
+        if not connection.in_transaction:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
         # A duplicate key means the same trigger was already processed.
         existing = connection.execute(
             """
@@ -251,6 +326,7 @@ def claim_attempt(connection, attempt_id, worker_id, lease_duration_seconds=300)
                 started_at = COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 finished_at = NULL,
                 raw_review = NULL,
+                error_message = NULL,
                 external_review_url = NULL
             WHERE id = ?
               AND status IN ('queued', 'interrupted')
@@ -412,14 +488,14 @@ def update_attempt_status(
                     finished_at = COALESCE(finished_at,
                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                     raw_review = COALESCE(raw_review, ?),
-                    error_message = COALESCE(?, error_message),
+                    error_message = CASE WHEN ? = 'completed' THEN NULL ELSE COALESCE(?, error_message) END,
                     external_review_url = COALESCE(?, external_review_url),
                     worker_id = NULL,
                     lease_expires_at = NULL
                 WHERE id = ?
                 """,
                 (
-                    new_status, raw_review, error_message,
+                    new_status, raw_review, new_status, error_message,
                     external_review_url, attempt_id,
                 ),
             )
@@ -487,7 +563,7 @@ def get_run_attempts(connection, run_id):
 
 def get_coverage(connection, run_id):
     """
-    Return reviewer coverage grouped by provider and case.
+    Return reviewer coverage grouped by provider, case, and context_condition.
 
     Each row reports actual attempt counts by outcome.
     """
@@ -497,6 +573,7 @@ def get_coverage(connection, run_id):
         SELECT
             provider,
             case_id,
+            context_condition,
             COUNT(*) AS total_attempts,
 
             SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END)
@@ -522,25 +599,25 @@ def get_coverage(connection, run_id):
 
         FROM benchmark_attempts
         WHERE run_id = ?
-        GROUP BY provider, case_id
-        ORDER BY provider, case_id
+        GROUP BY provider, case_id, context_condition
+        ORDER BY provider, case_id, context_condition
         """,
         (run_id,),
     ).fetchall()
 
 def get_coverage_matrix(connection, run_id):
     """
-    Show all eight benchmark cases for every provider in a run.
+    Show all eight benchmark cases for every provider and context_condition in a run.
 
     Cases without attempts are explicitly marked as not started.
     """
 
-    providers = connection.execute(
+    combinations = connection.execute(
         """
-        SELECT DISTINCT provider
+        SELECT DISTINCT provider, context_condition
         FROM benchmark_attempts
         WHERE run_id = ?
-        ORDER BY provider
+        ORDER BY provider, context_condition
         """,
         (run_id,),
     ).fetchall()
@@ -549,8 +626,9 @@ def get_coverage_matrix(connection, run_id):
 
     matrix = []
 
-    for provider_row in providers:
-        provider = provider_row["provider"]
+    for combo in combinations:
+        provider = combo["provider"]
+        context_condition = combo["context_condition"]
 
         for case_id in cases:
             rows = connection.execute(
@@ -560,9 +638,10 @@ def get_coverage_matrix(connection, run_id):
                 WHERE run_id = ?
                   AND provider = ?
                   AND case_id = ?
+                  AND context_condition = ?
                 GROUP BY status
                 """,
-                (run_id, provider, case_id),
+                (run_id, provider, case_id, context_condition),
             ).fetchall()
 
             counts = {row["status"]: row["count"] for row in rows}
@@ -572,6 +651,7 @@ def get_coverage_matrix(connection, run_id):
             matrix.append({
                 "provider": provider,
                 "case_id": case_id,
+                "context_condition": context_condition,
                 "total_attempts": total,
                 "completed": counts.get("completed", 0),
                 "failed": counts.get("failed", 0),

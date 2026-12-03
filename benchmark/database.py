@@ -326,7 +326,24 @@ def initialize_database(connection):
                 connection.execute("DROP TABLE benchmark_attempts")
                 connection.execute("ALTER TABLE benchmark_attempts_new RENAME TO benchmark_attempts")
 
-        connection.executescript(SCHEMA)
+        statements = []
+        current_stmt = []
+        for line in SCHEMA.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("--") or not stripped:
+                continue
+            current_stmt.append(line)
+            stmt_candidate = "\n".join(current_stmt)
+            if sqlite3.complete_statement(stmt_candidate):
+                statements.append(stmt_candidate)
+                current_stmt = []
+        if current_stmt:
+            stmt_candidate = "\n".join(current_stmt).strip()
+            if stmt_candidate:
+                statements.append(stmt_candidate)
+
+        for stmt in statements:
+            connection.execute(stmt)
 
         fk_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
         if fk_violations:
@@ -356,17 +373,6 @@ def initialize_database(connection):
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_run_idempotency
             ON benchmark_attempts(run_id, idempotency_key)
-            """
-        )
-
-        # Handle legacy running attempts with NULL lease expiration: assign a 5-minute grace period
-        connection.execute(
-            """
-            UPDATE benchmark_attempts
-            SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+300 seconds'),
-                lease_generation = CASE WHEN lease_generation = 0 THEN 1 ELSE lease_generation END
-            WHERE status = 'running'
-              AND lease_expires_at IS NULL
             """
         )
 

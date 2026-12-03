@@ -244,8 +244,6 @@ class BaseRealReviewer(ABC):
 class ManualImportReviewer(BaseRealReviewer):
     """Adapter for importing reviews from external sources manually."""
 
-    name = "manual-import"
-
     def __init__(self, provider_name: str):
         config = ReviewerConfig(
             name=provider_name,
@@ -680,9 +678,10 @@ class GreptileReviewer(BaseRealReviewer):
         base_commit = (request.base_commit or "unknown")[:7]
         head_commit = (request.head_commit or "unknown")[:7]
         uuid_part = (request.attempt_uuid or "").strip()
-
         if not uuid_part and request.attempt_id is not None:
             uuid_part = f"att-{request.attempt_id}"
+        if not uuid_part:
+            raise ValueError("attempt_uuid is required for generating API request session ID.")
 
         parts = [
             "benchmark",
@@ -690,10 +689,8 @@ class GreptileReviewer(BaseRealReviewer):
             request.context_condition,
             base_commit,
             head_commit,
+            uuid_part,
         ]
-
-        if uuid_part:
-            parts.append(uuid_part)
 
         session_id = "-".join(parts)
         query_id = session_id.replace("benchmark-", "query-", 1)
